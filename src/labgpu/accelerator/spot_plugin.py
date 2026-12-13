@@ -2,14 +2,16 @@
 Spot launch mode as Backend.AI accelerator plugins (SPEC 2.12).
 
 `gpu_spot_1..5` each offer `<key>.shares` for one GPU model, e.g. `cuda-pro6000-spot.shares`. A
-spot session is a normal Backend.AI session that requests a share of one GPU (0 < share <= 1) from
-the WebUI session launcher; several spot sessions can share a GPU up to a total of 1. The slot
-capacity is the number of GPUs of that model the idleness monitor currently judges lendable or
-lent, re-read every time the agent refreshes its slots (30 s in 26.8), so the manager only
-schedules spot sessions while there is room. This plugin picks the GPU a new spot session runs on
-(a LENDABLE one) and caps its memory with HAMi-core; the other GPUs of the model are attached too,
-because cuda-checkpoint can only move a process to a GPU it can see, but capped at 1 MiB so the
-session cannot use them. Moving the session when the owner comes back is the monitor's job.
+spot session is a normal Backend.AI session that requests an amount of GPUs (one GPU = 1, any
+multiple of 0.01, it may exceed 1) from the WebUI session launcher; several spot sessions can share
+a GPU up to a total of 1. The request is cut into pieces of `unit` (config, default 1.0) plus one
+smaller remainder, and each piece gets a GPU of its own (SPEC 2.12). The slot capacity is the
+number of GPUs of that model the idleness monitor currently judges lendable or lent, re-read every
+time the agent refreshes its slots (30 s in 26.8), so the manager only schedules spot sessions
+while there is room. This plugin picks the GPU of each piece (LENDABLE ones) and caps its memory
+with HAMi-core; the session sees only the GPUs that got pieces. The other GPUs of the model are
+attached too, because cuda-checkpoint can only move a process to a GPU it can see, but capped at
+1 MiB so the session cannot use them. Moving a piece when the owner comes back is the monitor's job.
 
 The monitor runs in a background thread of the agent itself, started by the first spot plugin
 that initialises (SPEC 2.13); there is no separate service.
@@ -25,7 +27,7 @@ from dataclasses import replace
 import logging
 import time
 from collections.abc import Collection, Mapping, Sequence
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -66,7 +68,6 @@ from ..fraction import HAMI_LOG_LEVEL, MEMORY_SHARED_CACHE
 from ..paths import agent_state_dir, default_cuda_checkpoint, default_hook_path
 from ..spot.ckpt import CONTAINER_CUDA_CHECKPOINT, CONTAINER_STATE_FILE, OOM_SIGNAL, RESUME_SIGNAL
 from ..selection import GpuSelector, key_label, validate_key
-from ..sizes import MiB
 from ..spot.config import Config as SpotConfigFile
 from ..spot.hostinfo import node_size
 from ..spot.pool import Pool, resolve as resolve_pool
@@ -87,12 +88,9 @@ POOL_DEVICE_ID = DeviceId("spot")
 # Env handed to spot containers; the monitor recognises spot sessions by it (SPEC 2.12).
 ENV_SPOT = "LABGPU_SPOT"
 ENV_SPOT_UUIDS = "LABGPU_SPOT_UUIDS"
-ENV_SPOT_GPU = "LABGPU_SPOT_GPU"
-ENV_SPOT_SHARE = "LABGPU_SPOT_SHARE"
 CONTAINER_PYTHON_DIR = "/opt/labgpu/python"
 CONTAINER_PROFILE = "/etc/profile.d/labgpu-spot.sh"
 INJECT_DIR = Path(__file__).resolve().parent.parent / "spot" / "inject"
-BLOCKED_LIMIT = "1m"  # HAMi-core limit for GPUs the session must not use (0 would mean unlimited)
 RESERVE_SECONDS = 120.0  # how long a share handed to a new session stays taken before the monitor reports it
 QUANTUM = Decimal("0.01")  # smallest spot share (SPEC 2.12)
 
@@ -119,6 +117,7 @@ class LabGpuSpotPlugin(AbstractComputePlugin):
     _handed_out: list[tuple[str, float, float]] | None = None  # (GPU uuid, when, share) handed to new sessions
     _container_uuids: dict[str, list[str]] | None = None  # container -> its LABGPU_SPOT_UUIDS
     pool: Pool | None = None  # shared spot pool (SPEC 2.16); None keeps the SPEC 2.12 behaviour
+    unit: Decimal = Decimal(1)  # default allocation unit: a request is cut into pieces of this size (SPEC 2.12)
 
     @property
     def slot(self) -> SlotName:
@@ -145,6 +144,7 @@ class LabGpuSpotPlugin(AbstractComputePlugin):
         )
         self.spot_status_max_age = float(cfg.get("spot_status_max_age", spotstatus.DEFAULT_MAX_AGE))
         self.hook_path = Path(cfg["hook_path"]) if cfg.get("hook_path") else default_hook_path()
+        self.unit = self._read_unit(cfg.get("unit"))
         self._handed_out = []
         self.slot_types = ((self.slot, SlotTypes.COUNT),)
         self.exclusive_slot_types = {str(self.slot)}
@@ -180,6 +180,19 @@ class LabGpuSpotPlugin(AbstractComputePlugin):
             self.key,
             [g.uuid for g in self._gpus or []],
         )
+
+    def _read_unit(self, raw: Any) -> Decimal:
+        """`unit` (SPEC 2.12): 0 < unit <= 1 in steps of 0.01; anything else is logged and means 1.0."""
+        if raw is None or str(raw).strip() == "":
+            return Decimal(1)
+        try:
+            unit = Decimal(str(raw).strip())
+            if 0 < unit <= 1 and unit == unit.quantize(QUANTUM):
+                return unit
+        except (InvalidOperation, ValueError):
+            pass
+        log.error("[%s] bad spot unit %r (need 0 < unit <= 1 in steps of 0.01); using 1.0", self.entry_name, raw)
+        return Decimal(1)
 
     def _read_pool(self, sections: Mapping[str, Any]) -> Pool | None:
         """`monitor/pool/*` (SPEC 2.16.1). Set it the same on every gpu_spot_N of a node. Bad values: no pool."""
@@ -290,75 +303,77 @@ class LabGpuSpotPlugin(AbstractComputePlugin):
 
     # ---- container creation ----
 
-    def _pick(self, share: float) -> tuple[str, int]:
-        """The GPU for a new spot session with `share` and its memory cap in bytes (SPEC 2.12)."""
-        if self.pool is not None:
-            return self._pick_idle(share)
-        now = time.time()
-        handed = [h for h in (self._handed_out or []) if now - h[1] < RESERVE_SECONDS]
-        status = spotstatus.read_status(self.spot_status_path, now, self.spot_status_max_age)
-        taken = spotstatus.unreported(handed, status)
-        uuids = [g.uuid for g in self._gpus or []]
-        picked = spotstatus.pick_spot_gpu(uuids, status, share, taken)
-        if picked is not None:
-            uuid, capacity = picked
-            cap = int(capacity * share)
-        else:
-            fallback = spotstatus.roomiest_spot_gpu(uuids, status, taken)
-            if fallback is not None:
-                # Fragmented: the manager saw enough share in total, but no single GPU has it.
-                uuid, capacity, left = fallback
-                cap = int(capacity * left)
-                log.warning(
-                    "[%s] no GPU has room for share %.2f; placed on %s with %.2f of it until the monitor moves it",
-                    self.entry_name, share, uuid, left,
-                )
-            else:
-                # The manager only schedules while there is room, so this is a race; the monitor
-                # will move or park the session. Cap it hard meanwhile.
-                log.warning("[%s] no lendable GPU for a new spot session", self.entry_name)
-                uuid, cap = (uuids[0] if uuids else ""), 0
-        handed.append((uuid, now, share))
-        self._handed_out = handed
-        return uuid, cap
-
-    def _pick_idle(self, share: float) -> tuple[str, int]:
+    def _pick(self, pieces: Sequence[Decimal]) -> list[spotstatus.PiecePlacement]:
         """
-        Pool mode (SPEC 2.16.4): no share is reserved. The session starts on the GPU with the most
-        room as a starting point only; the monitor opens its device file only while that GPU can
-        host spots and moves an idle session to a roomier GPU when it fills up.
+        The GPU of every piece of a new spot session and its memory cap (SPEC 2.12): largest piece
+        first, each to the GPU it leaves fullest, pieces on one GPU merged. Largest share first.
+        """
+        uuids = [g.uuid for g in self._gpus or []]
+        now = time.time()
+        if self.pool is not None:
+            placed = self._pick_idle(pieces, uuids)
+        else:
+            handed = [h for h in (self._handed_out or []) if now - h[1] < RESERVE_SECONDS]
+            status = spotstatus.read_status(self.spot_status_path, now, self.spot_status_max_age)
+            taken = spotstatus.unreported(handed, status)
+            placed = spotstatus.pick_spot_pieces(uuids, status, pieces, taken)
+            for p in placed:
+                if p.uuid and p.share < p.requested:
+                    # Fragmented: the manager saw enough share in total, but no single GPU has it.
+                    log.warning(
+                        "[%s] no GPU has room for a piece of %s; placed on %s with %s of it until the monitor moves it",
+                        self.entry_name, p.requested, p.uuid, p.share,
+                    )
+                elif not p.uuid:
+                    # The manager only schedules while there is room, so this is a race; the monitor
+                    # will move or park the session. Cap it hard meanwhile.
+                    log.warning("[%s] no lendable GPU for a piece of a new spot session", self.entry_name)
+            placed = [
+                p if p.uuid else spotstatus.PiecePlacement(uuids[0] if uuids else "", p.requested, p.requested, 0)
+                for p in placed
+            ]
+        merged = spotstatus.merge_placements(placed)
+        if self.pool is None:
+            self._handed_out = [*handed, *((p.uuid, now, float(p.share)) for p in merged if p.uuid)]
+        return merged
+
+    def _pick_idle(self, pieces: Sequence[Decimal], uuids: Sequence[str]) -> list[spotstatus.PiecePlacement]:
+        """
+        Pool mode (SPEC 2.16.4): no share is reserved. Each piece starts on the GPU with the most
+        room (counting the pieces just placed) as a starting point only; the monitor opens its
+        device file only while that GPU can host spots and moves an idle session to a roomier GPU
+        when it fills up.
         """
         status = spotstatus.read_status(self.spot_status_path, time.time(), self.spot_status_max_age)
-        uuids = [g.uuid for g in self._gpus or []]
-        picked = spotstatus.pick_idle_gpu(uuids, status, share)
-        if picked is None:
-            # Every GPU is the owners' (or the status is unknown): created anyway, with a hard cap;
-            # the monitor keeps its devices closed until a GPU can host it.
-            return (uuids[0] if uuids else ""), 0
-        uuid, capacity, usable = picked
-        return uuid, int(capacity * usable)
+        placed: list[spotstatus.PiecePlacement] = []
+        given: dict[str, float] = {}
+        for p in sorted(pieces, reverse=True):
+            picked = spotstatus.pick_idle_gpu(uuids, status, float(p), given)
+            if picked is None:
+                # Every GPU is the owners' (or the status is unknown): created anyway, with a hard cap;
+                # the monitor keeps its devices closed until a GPU can host it.
+                placed.append(spotstatus.PiecePlacement(uuids[0] if uuids else "", p, p, 0))
+                continue
+            uuid, capacity, usable = picked
+            given[uuid] = given.get(uuid, 0.0) + float(p)
+            placed.append(spotstatus.PiecePlacement(uuid, p, p, int(capacity * usable)))
+        return placed
 
     async def generate_docker_args(self, docker: Any, device_alloc: Any) -> Mapping[str, Any]:
         if not self.enabled or self._allocated(device_alloc) <= 0:
             return {}
         gpus = self._gpus or []
-        share = float(self._allocated(device_alloc))
-        if share > 1:
-            log.warning("[%s] spot share %.2f is over one GPU; capped at 1 (SPEC 2.12)", self.entry_name, share)
-            share = 1.0
-        chosen, cap = await asyncio.to_thread(self._pick, share)
-        # Programs see only the chosen GPU (cuda:0), so they cannot touch the others at all; the
-        # others stay attached because cuda-checkpoint moves a process only to an attached GPU,
-        # visible to it or not (SPEC 2.12, checked on the lab servers).
-        order = [chosen] + [g.uuid for g in gpus if g.uuid != chosen]
+        total = self._allocated(device_alloc)
+        pieces = spotstatus.split_pieces(total, self.unit)
+        placed = await asyncio.to_thread(self._pick, pieces)
+        # Programs see only the GPUs that got pieces (cuda:0, cuda:1, ... largest share first), so
+        # they cannot touch the others at all; the others stay attached because cuda-checkpoint
+        # moves a process only to an attached GPU, visible to it or not (SPEC 2.12, checked on the
+        # lab servers).
         env = {
             ENV_SPOT: "1",
             ENV_SPOT_UUIDS: ",".join(g.uuid for g in gpus),
-            ENV_SPOT_GPU: chosen,
-            ENV_SPOT_SHARE: f"{share:g}",
-            # Below share x capacity when placed on a fragmented GPU; the monitor raises it once there is room.
-            "LABGPU_SPOT_CAP": str(max(cap // MiB, 1)),
-            "CUDA_VISIBLE_DEVICES": chosen,
+            **spotstatus.piece_env(placed, [g.uuid for g in gpus], self.unit, total),
             "CUDA_DEVICE_MEMORY_SHARED_CACHE": MEMORY_SHARED_CACHE,
             "LIBCUDA_LOG_LEVEL": HAMI_LOG_LEVEL,
             # SPEC 2.12: the out-of-memory error for a session that cannot be moved.
@@ -370,10 +385,6 @@ class LabGpuSpotPlugin(AbstractComputePlugin):
             "LABGPU_SPOT_RESUME_SIGNAL": str(RESUME_SIGNAL),
             **browser_environ(self.key),
         }
-        for i, uuid in enumerate(order):
-            env[f"CUDA_DEVICE_MEMORY_LIMIT_{i}"] = (
-                f"{max(cap // MiB, 1)}m" if uuid == chosen else BLOCKED_LIMIT
-            )
         args: dict[str, Any] = {"Env": [f"{k}={v}" for k, v in env.items()]}
         if not self.is_fake:
             # NVML indices, not UUIDs: the stock cuda plugin looks DeviceIDs up by index when it

@@ -16,6 +16,8 @@ from typing import Any
 KERNEL_LABEL = "ai.backend.kernel-id"
 ENV_SPOT = "LABGPU_SPOT"
 ENV_SPOT_UUIDS = "LABGPU_SPOT_UUIDS"
+ENV_SPOT_PIECES = "LABGPU_SPOT_PIECES"
+ENV_SPOT_CAPS = "LABGPU_SPOT_CAPS"
 
 
 class DockerError(RuntimeError):
@@ -34,13 +36,40 @@ class SpotContainer:
     id: str
     pid: int
     uuids: tuple[str, ...]  # every GPU attached to it: where it may run or be moved to
-    gpu: str = ""  # the GPU the spot plugin gave it (LABGPU_SPOT_GPU at creation)
-    share: float = 1.0  # its share of one GPU (LABGPU_SPOT_SHARE, SPEC 2.12)
-    cap: int = 0  # memory limit the plugin gave it at creation, bytes (LABGPU_SPOT_CAP, MiB); 0 unknown
+    gpu: str = ""  # the first GPU the spot plugin gave it (legacy LABGPU_SPOT_GPU at creation)
+    share: float = 1.0  # the amount it holds in GPUs (LABGPU_SPOT_SHARE, SPEC 2.12); one GPU = 1
+    cap: int = 0  # memory limit the plugin gave its first piece at creation, bytes (LABGPU_SPOT_CAP, MiB); 0 unknown
+    pieces: tuple[tuple[str, float], ...] = ()  # (GPU UUID, share) per piece, CUDA index order (LABGPU_SPOT_PIECES)
+    caps: tuple[int, ...] = ()  # memory limit of each piece at creation, bytes (LABGPU_SPOT_CAPS, MiB); () unknown
     user: str = ""  # "uid:gid" of the session user (LOCAL_USER_ID / LOCAL_GROUP_ID), "" unknown
     config_dir: str = ""  # host path mounted at /home/config, for the state file (SPEC 2.15)
     cpus: int = 0  # CPU cores it asked for (cpuset size), 0 unknown; for the pool figures (SPEC 2.16.5)
     mem: int = 0  # memory limit it asked for, bytes, 0 none or unknown
+
+    def held_pieces(self) -> tuple[tuple[str, float], ...]:
+        """(GPU, share) per piece it was given; an older session without pieces has its one GPU."""
+        return self.pieces or (((self.gpu, min(self.share, 1.0)),) if self.gpu else ())
+
+    def cap_of(self, gpu: str) -> int:
+        """The memory limit (bytes) it was created with on `gpu`, 0 unknown."""
+        for (u, _), cap in zip(self.pieces, self.caps):
+            if u == gpu:
+                return cap
+        return self.cap if gpu == self.gpu else 0
+
+
+def parse_pieces(value: str | None) -> tuple[tuple[str, float], ...]:
+    """`<GPU UUID>:<share>,...` (LABGPU_SPOT_PIECES); malformed entries are skipped (SPEC 2.12)."""
+    out: list[tuple[str, float]] = []
+    for item in (value or "").split(","):
+        uuid, _, text = item.strip().rpartition(":")
+        try:
+            share = float(text)
+        except ValueError:
+            continue
+        if uuid and 0 < share <= 1:
+            out.append((uuid, share))
+    return tuple(out)
 
 
 def parse_share(value: str | None) -> float:
@@ -100,12 +129,21 @@ def is_spot(inspect: Mapping[str, Any]) -> bool:
 
 def parse_spot(inspect: Mapping[str, Any]) -> SpotContainer:
     env = _env(inspect)
+    pieces = parse_pieces(env.get(ENV_SPOT_PIECES))
+    if pieces:
+        gpu, share = pieces[0][0], sum(sh for _, sh in pieces)
+    else:
+        # A session created before pieces existed: one piece, `<LABGPU_SPOT_GPU>:<s>` (SPEC 2.12).
+        gpu, share = env.get("LABGPU_SPOT_GPU", ""), parse_share(env.get("LABGPU_SPOT_SHARE"))
+    caps = tuple(int(c) << 20 for c in env.get(ENV_SPOT_CAPS, "").split(",") if c.isdigit())
     return SpotContainer(
         id=inspect["Id"],
         pid=int((inspect.get("State") or {}).get("Pid") or 0),
         uuids=tuple(u for u in env.get(ENV_SPOT_UUIDS, "").split(",") if u),
-        gpu=env.get("LABGPU_SPOT_GPU", ""),
-        share=parse_share(env.get("LABGPU_SPOT_SHARE")),
+        gpu=gpu,
+        share=share,
+        pieces=pieces,
+        caps=caps if len(caps) == len(pieces) else (),
         cap=int(env["LABGPU_SPOT_CAP"]) << 20 if env.get("LABGPU_SPOT_CAP", "").isdigit() else 0,
         user=_session_user(env),
         config_dir=_config_dir(inspect),

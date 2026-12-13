@@ -436,8 +436,8 @@ GPU에 스팟 프로세스가 있으면 LENT(회수 조건이 있으면 RECLAIMI
 
 - `lent_job`: 그 GPU 위 첫 스팟 세션 컨테이너 ID 앞 12자리, 없으면 `null`. `lent_since`: 그 GPU에서 스팟을
   처음 본 시각.
-- `spots`: 그 GPU 위 스팟 세션 전부와 각자의 몫. 아직 GPU 프로세스가 없는 스팟은 배정받은 GPU(`LABGPU_SPOT_GPU`,
-  옮겨졌으면 옮겨 간 GPU)에 `"idle": true`로 들어갑니다(규칙 1-1). `seen`은 감시기가 그 컨테이너를 처음 본 시각. `spot_share`: 몫의 합(0~1). `spot_capacity`: 스팟 전체가 쓸 수 있는
+- `spots`: 그 GPU 위 스팟 세션 전부와 각자의 몫. 아직 GPU 프로세스가 없는 스팟은 배정받은 조각의 GPU(`LABGPU_SPOT_PIECES`,
+  옮겨졌으면 옮겨 간 GPU)에 `"idle": true`로 들어갑니다(규칙 1-1). 여기의 `share`는 세션 전체 양이 아니라 **그 GPU의 조각 몫**입니다. `seen`은 감시기가 그 컨테이너를 처음 본 시각. `spot_share`: 몫의 합(0~1). `spot_capacity`: 스팟 전체가 쓸 수 있는
   메모리(전체 - 스팟을 뺀 사용량 - `mem_reserve_mib`, 바이트). 스팟 플러그인이 새 세션의 GPU와 메모리 상한을 정할 때 씁니다.
 - `pool`(2.16.5, 구현됨): 풀이 꺼져 있으면 `{"enabled": false}`. 켜져 있으면 `enabled`, `cpu_cores`, `mem_gib`(명목 크기), `max_sessions`,
   `mem_floor_gib`, `mem_pressure`(노드 MemAvailable이 바닥 밑), `sessions`(지금 스팟 세션 수), `requested_cpu_cores`,
@@ -465,7 +465,7 @@ OOM 오류로 한도를 1MiB로 낮춘 세션(`limited`).
     가정하지 않음, 원칙 2).
   - 소유자 컨테이너 목록도 이어 받으므로, 꺼져 있던 동안 새로 GPU를 받은 세션은 첫 틱에 "새 소유자"로 활동이 됩니다.
     소유자가 그 사이 GPU를 쓰기 시작했다면 첫 틱의 사용률, 메모리, CPU 판정으로 바로 회수됩니다.
-  - `assigned`를 이어 받지 않으면 옮겨진 스팟이 처음 받은 GPU(`LABGPU_SPOT_GPU`)를 기준으로 판정되어 "받지 않은 GPU를
+  - `assigned`를 이어 받지 않으면 옮겨진 스팟이 처음 받은 GPU(`LABGPU_SPOT_PIECES`)를 기준으로 판정되어 "받지 않은 GPU를
     씀"(규칙 10)으로 붙잡히므로, 지금 있는 컨테이너에 한해 이어 받습니다.
 - 저장된 상태가 없거나, 오래됐거나, 읽을 수 없으면 예전처럼 모든 GPU를 방금 쓴 것으로 보고 유휴 시간을 처음부터 잽니다.
 - 저장된 상태에 없는 스팟 세션(새 세션, 또는 저장된 상태 없이 재시작한 뒤 처음 보는 세션)은 컨테이너 안
@@ -490,9 +490,17 @@ OOM 오류로 한도를 1MiB로 낮춘 세션(`limited`).
 
 - 각 플러그인은 GPU 종류 하나를 맡아 `<key>.shares` 슬롯을 냅니다(예: key `cuda-pro6000-spot` →
   `cuda-pro6000-spot.shares`). **소수로 요청할 수 있습니다**(사용자 결정, 0.01 단위). 세션 하나가 받는 양 `s`는
-  GPU 한 장에 대한 몫이며 1 이하여야 합니다(한 세션은 GPU 한 장 안에서만 돕니다). GPU 한 장에는 몫의 합이 1이 될
-  때까지 스팟 세션이 여럿 들어갑니다. 슬롯 이름이 `.shares`로 끝나야 WebUI 세션 런처가 소수 입력을 허용합니다. 설정 키: `key`(필수), `model_pattern`, `min_memory`, `max_memory`,
-  `device_mask`(1.2와 같은 GPU 선택), `display_name`, `display_unit`, `spot_status_path`, `spot_status_max_age`,
+  GPU 장 수로 센 양이며 1을 넘어도 됩니다(GPU 한 장 = 1).
+- **조각과 기본 단위(사용자 결정 2026-12-12).** 이전의 "`s` ≤ 1, 한 세션은 GPU 한 장 안에서만" 규칙(커밋 5aca447,
+  afaa714)은 사용자가 승인한 적이 없어 폐기합니다.
+  - 종류마다 기본 할당 단위 `unit`(설정 키, 기본 `1.0`, 0.01 단위, 0 초과 1 이하)이 있습니다. 요청 `s`는 `unit`
+    크기의 조각들과, 나누어 떨어지지 않으면 남은 작은 조각 하나로 잘립니다(`unit` 1.0에서 1.5 = 1.0 + 0.5,
+    `unit` 0.5에서 1.5 = 0.5 × 3).
+  - 조각마다 GPU를 하나씩 고르며(아래 GPU 고르기), 조각들은 여러 GPU에 나뉘어 들어갈 수 있습니다. 같은 GPU에
+    두 조각이 들어가면 그 GPU의 몫은 두 조각의 합입니다(GPU 한 장의 몫 합은 1 이하).
+  - 세션에는 **받은 조각이 있는 GPU만**, 각 GPU에서 받은 몫만큼만 보입니다(아래 메모리 제한).
+  GPU 한 장에는 몫의 합이 1이 될 때까지 스팟 조각이 여럿 들어갑니다. 슬롯 이름이 `.shares`로 끝나야 WebUI 세션 런처가 소수 입력을 허용합니다. 설정 키: `key`(필수), `model_pattern`, `min_memory`, `max_memory`,
+  `device_mask`(1.2와 같은 GPU 선택), `display_name`, `display_unit`, `spot_status_path`, `spot_status_max_age`, `unit`(기본 조각 크기, 위),
   `monitor_enabled`(기본 `true`, 2.13), `monitor/<구역>/<키>`(감시기 설정, 2.2).
 - 표시 이름은 `display_name`, `display_unit`으로 정합니다(`scripts/register_slots.sh`는 주인 슬롯 이름 + " Spot",
   예: "PRO 6000 Spot"). 설정이 없으면 **노드의 GPU와 상관없이 key에서** 만듭니다(`cuda-pro5000-72-spot` →
@@ -505,25 +513,27 @@ OOM 오류로 한도를 1MiB로 낮춘 세션(`limited`).
   **지금 LENDABLE이거나 LENT인 그 종류 GPU 수**(GPU 한 장 = 1)를 보고하고(현황 파일, 없거나 오래됐으면 0), agent가
   30초마다 이를 매니저에 다시 알리므로 매니저는 빈자리가 있을 때만 스팟 세션을 배정합니다. 자리가 없으면 세션은
   대기(PENDING)합니다.
-  - 한계: 매니저는 합계만 보므로, 두 GPU에 0.6씩 차 있으면 합계로는 0.8이 남아도 0.8짜리 세션이 들어갈 GPU는
-    없습니다(조각남). 이때 플러그인은 몫이 가장 많이 남은 GPU에 두되 메모리 상한은 그 GPU에 남은 몫만큼만 주고
-    WARNING을 남깁니다. 감시기가 자리가 나는 대로 옮기며, 그 전에는 요청보다 적은 메모리로 돕니다.
+  - 한계: 매니저는 합계만 보므로, 두 GPU에 0.6씩 차 있으면 합계로는 0.8이 남아도 1.0 조각이 들어갈 GPU는
+    없습니다(조각남). 이때 플러그인은 그 조각을 몫이 가장 많이 남은 GPU에 두되 메모리 상한은 그 GPU에 남은 몫만큼만
+    주고 WARNING을 남깁니다. 감시기가 자리가 나는 대로 옮기며(3-1), 그 전에는 요청보다 적은 메모리로 돕니다.
 - **GPU 고르기와 메모리 제한.** 새 스팟 세션이 쓸 GPU는 플러그인이 고릅니다. 현황 파일에서 LENDABLE이거나
   회수 조건 없이 LENT인 GPU 가운데, 남은 몫(1 - 이미 올라간 스팟 몫의 합 - 최근 120초 안에 이 플러그인이 새 세션에
-  준 몫 가운데 감시기가 아직 현황 파일에 올리지 않은 것)이 `s` 이상인 것 중 **남는 몫이 가장 적어지는 것**(같으면 스팟 용량이 큰 것)입니다. 한 GPU를 먼저 채워
-  다른 GPU는 통째로 남기려는 것입니다.
+  준 몫 가운데 감시기가 아직 현황 파일에 올리지 않은 것)이 조각 크기 이상인 것 중 **남는 몫이 가장 적어지는 것**(같으면
+  스팟 용량이 큰 것)입니다. 큰 조각부터 차례로 고르고, 앞 조각이 잡은 몫은 다음 조각을 고를 때 뺍니다. 한 GPU를 먼저
+  채워 다른 GPU는 통째로 남기려는 것입니다.
   - 감시기는 빈 스팟도 바로 올리므로(규칙 1-1), 내준 몫을 두 번 세지 않도록 같은 GPU에 같은 몫으로 `seen`이 내준
-    시각 이후인 스팟이 현황 파일에 있으면 그 몫은 하나씩 짝지어 뺍니다.
+    시각 이후인 스팟 조각이 현황 파일에 있으면 그 몫은 하나씩 짝지어 뺍니다.
   - 스팟 용량(`spot_capacity`)은 그 GPU에서 스팟 전체가 쓸 수 있는 메모리입니다: 전체 - 스팟을 뺀 사용량 -
     `mem_reserve_mib`(감시기가 매 틱 계산해 현황 파일에 씀).
-  - 프로그램에는 **그 GPU 하나만** 보이게 합니다(`CUDA_VISIBLE_DEVICES=<고른 GPU>`, 프로그램의 `cuda:0`). HAMi-core로
-    메모리를 `s × 스팟 용량`으로 제한합니다(`CUDA_DEVICE_MEMORY_LIMIT_0`). 다른 GPU는 CUDA에 보이지 않으므로
-    컨텍스트조차 만들 수 없습니다.
+  - 프로그램에는 **조각을 받은 GPU만** 보이게 합니다(`CUDA_VISIBLE_DEVICES=<받은 GPU들>`, 몫이 큰 GPU부터
+    `cuda:0`, `cuda:1`, ...). HAMi-core로 각 GPU의 메모리를 `그 GPU의 몫 × 그 GPU의 스팟 용량`으로 제한합니다
+    (`CUDA_DEVICE_MEMORY_LIMIT_<i>`). 받지 않은 GPU는 CUDA에 보이지 않으므로 컨텍스트조차 만들 수 없습니다.
   - 같은 종류의 **나머지 GPU도 컨테이너에는 붙입니다.** cuda-checkpoint는 컨테이너에 붙은 GPU라면 프로세스의
-    `CUDA_VISIBLE_DEVICES`에 없어도 그리로 옮길 수 있습니다(2026-09-27 Primary 실측). `CUDA_DEVICE_MEMORY_LIMIT_1..`은
-    1MiB로 둡니다(`nvidia-smi` 표시용, 2.12 규칙 6 참고).
-  - 환경변수: `LABGPU_SPOT=1`, `LABGPU_SPOT_UUIDS`(붙인 GPU 전체), `LABGPU_SPOT_GPU`(고른 GPU),
-    `LABGPU_SPOT_SHARE`(받은 몫 `s`, 감시기가 자리 계산에 씀). HAMi-core 로그는 주인 쪽과 같이 `LIBCUDA_LOG_LEVEL=1`(1.7).
+    `CUDA_VISIBLE_DEVICES`에 없어도 그리로 옮길 수 있습니다(2026-09-27 Primary 실측). 받은 GPU 다음 index의
+    `CUDA_DEVICE_MEMORY_LIMIT_<i>`는 1MiB로 둡니다(`nvidia-smi` 표시용, 2.12 규칙 6 참고).
+  - 환경변수: `LABGPU_SPOT=1`, `LABGPU_SPOT_UUIDS`(붙인 GPU 전체), `LABGPU_SPOT_PIECES`(조각별 `<GPU UUID>:<몫>`을
+    쉼표로 이은 것, 감시기가 자리 계산에 씀), `LABGPU_SPOT_UNIT`(기본 단위), `LABGPU_SPOT_SHARE`(받은 양 `s`).
+    이전 형식(`LABGPU_SPOT_GPU` + `LABGPU_SPOT_SHARE`)으로 뜬 세션은 조각 하나(`<LABGPU_SPOT_GPU>:<s>`)로 읽습니다. HAMi-core 로그는 주인 쪽과 같이 `LIBCUDA_LOG_LEVEL=1`(1.7).
     `DeviceRequests`에는 NVML 인덱스로 넣습니다.
   - HAMi-core(`hook_path`, 기본 `<체크아웃>/.venv/lib/libvgpu.so`)가 없으면 메모리를 제한할 수 없으므로
     ERROR를 남기고 스팟 플러그인을 끕니다(스팟 자리 0). 주인 우선 원칙입니다.
@@ -543,8 +553,30 @@ OOM 오류로 한도를 1MiB로 낮춘 세션(`limited`).
 
 규칙:
 
-1. 스팟 세션 하나는 GPU 하나에서만 돕니다. GPU 하나에는 몫(`LABGPU_SPOT_SHARE`, 없으면 1)의 합이 1 이하인 만큼
-   스팟 세션이 여럿 돕니다.
+1. **자리 계산과 회수는 조각 단위입니다**(사용자 결정 2026-12-12, 이전의 "스팟 세션 하나는 GPU 하나에서만" 규칙
+   폐기). GPU 하나에는 그 위 스팟 조각 몫의 합이 1 이하인 만큼 조각이 여럿 돕니다. 아래 2~5의 옮기기, 멈춰 두기,
+   OOM 오류는 **회수에 걸린 GPU의 조각에만** 적용하고, 같은 세션의 다른 GPU 조각은 건드리지 않습니다.
+   - 조각을 옮길 때(3) 그 GPU를 쓰는 프로세스를 checkpoint 하고 device-map으로 그 GPU만 대상 GPU로 바꿉니다.
+     프로세스가 세션의 다른 GPU도 쓰고 있으면 그 GPU들은 그대로 둡니다(같이 몇 초 멈춤).
+   - 옮길 곳이 없으면(3-1로도 안 되면) 그 GPU를 쓰는 프로세스에 4, 5를 적용합니다. 1.5를 통째로 쓰는 프로그램처럼
+     한 프로세스가 여러 GPU를 쓰면 그 프로세스 전체가 OOM 오류를 받거나 멈춰집니다. 0.5 조각 셋에서 프로세스가 GPU마다
+     따로 돌면 회수된 GPU의 프로세스만 그렇게 됩니다. 프로그램이 이를 견디는지는 따지지 않습니다.
+   - **구현에서 정한 것(원문이 다루지 않아 주인에게 안전한 쪽으로 고름, 2026-12-13).**
+     - 한 세션에는 한 틱에 동작 하나만 냅니다. 같은 틱에 GPU 두 장이 회수되면 GPU UUID가 앞서는 쪽부터 처리하고 다음은 다음
+       틱에 합니다(동작이 끝날 때까지 컨테이너가 `busy`이므로 어차피 겹치지 못합니다).
+     - 조각을 옮길 곳(3, 3-1)과 되살릴 곳(5)에서 **같은 세션이 이미 조각을 가진 다른 GPU는 뺍니다.** device-map이 두 GPU를
+       맞바꾸므로, 그리로 옮기면 그 GPU의 컨텍스트가 회수된 GPU로 가 버립니다.
+     - 옮기려는 프로세스가 회수된 GPU 말고 **스팟을 받을 수 없는 다른 GPU도 쓰고 있으면** 옮기지 않고 그 프로세스를
+       통째로 멈춰 둡니다(옮기면 그 GPU 쪽 컨텍스트가 주인 GPU에 되살아나므로). 멈춰 둔 프로세스는 `ParkedSpot.span`(그
+       프로세스가 쓴 다른 GPU)이 모두 스팟을 받을 수 있게 된 뒤에야 되살립니다.
+     - 멈춰 둔 기록, OOM 오류를 낸 시각은 조각(컨테이너 + 회수된 GPU) 단위입니다. OOM 오류는 그 조각의 HAMi-core 제한만
+       1MiB로 낮추고 다른 조각의 제한은 그대로 둡니다.
+     - 플러그인이 조각을 둘 곳이 하나도 없으면(경쟁 상태) 그 조각들은 첫 GPU에 상한 1MiB로 두며, 그 GPU의 몫은 1을 넘지
+       않게 자릅니다. 감시기가 나중에 옮깁니다.
+     - 조각의 기본 단위 `unit`이 0 이하, 1 초과, 0.01 단위가 아니거나 숫자가 아니면 ERROR를 남기고 1.0으로 씁니다.
+     - 플러그인이 컨테이너에 `LABGPU_SPOT_CAPS`(조각별 시작 메모리 상한, MiB, `LABGPU_SPOT_PIECES`와 같은 순서)도 넣습니다.
+       감시기가 쓰는 `/tmp/labgpu-spot-env`에는 `CUDA_VISIBLE_DEVICES`(받은 GPU들), `LABGPU_SPOT_GPU`(첫 GPU),
+       `LABGPU_SPOT_PIECES`(조각별 몫, 감시기를 다시 띄워도 읽어 올 수 있게)가 들어갑니다.
 1-1. **[2026-10-24 대체됨: 2.16.4. `pool.enabled = true`인 노드에서는 빈 스팟이 GPU 몫을 세지 않고 먼저 쓰기 시작한 스팟이 가짐. 꺼진 노드(기본)에서는 아래가 그대로 동작.]** **빈 스팟도 몫을 셉니다(사용자 결정).** 세션을 띄워만 두고 GPU 프로세스가 아직 없는 스팟도 배정받은 GPU에
    몫을 차지합니다. 그렇지 않으면 그 GPU가 비어 보여 뒤에 온 스팟이 같은 GPU에 앉고, 먼저 온 스팟이 일을 시작할 때
    합이 1을 넘어 먼저 온 쪽이 밀려납니다. 다만 빈 스팟의 몫은 돌고 있는 스팟을 먼저 센 뒤 남은 몫 안에서만 잡으므로,
@@ -610,11 +642,11 @@ OOM 오류로 한도를 1MiB로 낮춘 세션(`limited`).
    있어도 남은 프로세스가 영원히 멈춰 있었습니다(2026-10-12 Secondary).
 6. **옮기거나 되살린 뒤.** 컨테이너 환경변수(`CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_MEMORY_LIMIT_*`)는 처음 값 그대로라,
    그대로 두면 새로 뜨는 프로그램이 **주인에게 돌아간 원래 GPU**를 봅니다. 그래서:
-   - HAMi-core 공유 제한 index 0(모든 프로그램의 `cuda:0`) = `s × 지금 GPU의 스팟 용량`(MiB 단위), 나머지 = 1MiB.
-     옮겨 간 프로세스도 device-map으로 `cuda:0`이 지금 GPU입니다.
-   - `/tmp/labgpu-spot-env`에 `CUDA_VISIBLE_DEVICES=<지금 GPU>`와 위 제한을 씁니다(세션 사용자 소유). 새 파이썬
+   - HAMi-core 공유 제한은 처음 순서(`cuda:0`, `cuda:1`, ...)를 그대로 두고, 옮긴 조각의 index만 `그 조각 몫 × 새 GPU의
+     스팟 용량`(MiB 단위)으로 바꿉니다. 나머지 index = 1MiB. 옮겨 간 프로세스도 device-map으로 같은 index가 새 GPU입니다.
+   - `/tmp/labgpu-spot-env`에 `CUDA_VISIBLE_DEVICES=<지금 받은 GPU들>`와 위 제한을 씁니다(세션 사용자 소유). 새 파이썬
      프로그램은 `sitecustomize`가, 새 셸은 `/etc/profile.d/labgpu-spot.sh`(읽기 전용 마운트, 비대화형 bash는 `BASH_ENV`)가
-     CUDA가 시작되기 전에 이 값을 가져가 지금 GPU 하나만 봅니다.
+     CUDA가 시작되기 전에 이 값을 가져가 지금 받은 GPU들만 봅니다.
    - 이미 떠 있던 셸이나 이 파일을 거치지 않는 프로그램은 처음 GPU를 봅니다. 그런 프로그램이 원래 GPU를 쓰면
      감시기는 스팟이 GPU 두 장에 걸친 것으로 보고 규칙 8(OOM 오류)을 적용합니다.
    - **컨테이너 안 `nvidia-smi` 표시와 host pid.** 원본 HAMi-core는 `CUDA_VISIBLE_DEVICES` 항목을 숫자로만 읽어,
@@ -626,14 +658,16 @@ OOM 오류로 한도를 1MiB로 낮춘 세션(`limited`).
 7. cuda-checkpoint가 없거나 드라이버가 580 미만이면 시작할 때 ERROR를 남기고, 옮기거나 멈춰 둘 수 없으므로
    4의 OOM 오류만 냅니다(`oom_grace_seconds`마다 다시). 처리기가 없거나 오류를 잡고 계속 돌면 주인 GPU를 함께
    쓰게 되므로, cuda-checkpoint가 동작하는 노드에서만 스팟을 켜는 것이 맞습니다. 이동이 실패하면 OOM 오류를 냅니다.
-8. GPU를 둘 이상 쓰는 스팟 세션에는 OOM 오류를 냅니다.
+8. [2026-12-12 폐기] 이전 규칙 "GPU를 둘 이상 쓰는 스팟 세션에는 OOM 오류"는 조각을 받은 GPU 안에서는 적용하지
+   않습니다. 받지 않은 GPU를 쓰면 규칙 10을 따릅니다.
 9. 세션 자체는 끝내지 않습니다. 다시 GPU를 쓰기 시작하면 규칙 2에 따라 빈 GPU로 배치됩니다.
 10. **스팟 쪽은 믿지 않습니다**(사용자 결정: 사용자는 믿어도 그 사용자의 AI 에이전트는 믿지 못함).
-    - 감시기는 세션마다 **받은 GPU**를 기억합니다(처음은 플러그인이 넣은 `LABGPU_SPOT_GPU`, 옮기거나 되살리면 그 GPU).
+    - 감시기는 세션마다 **받은 GPU들**(조각별)을 기억합니다(처음은 플러그인이 넣은 `LABGPU_SPOT_PIECES`, 조각을 옮기거나
+      되살리면 그 조각의 GPU만 바꿈).
       스팟 프로세스가 그 밖의 GPU(주인 GPU든 빈 GPU든)에서 보이면, 유예 없이 그 프로세스들만 곧바로 멈춰 두고
       **자동으로 되살리지 않습니다**(`held`, 현황 파일과 `labgpu-spot status`에 표시). 강제 종료는 하지 않습니다.
     - **장치 파일 권한으로 막습니다**(사용자 결정). 감시기는 스팟 컨테이너를 처음 보자마자 `docker exec -u root`로
-      받은 GPU의 `/dev/nvidia<minor>`만 `666`, 나머지 붙은 GPU는 `000`으로 바꿉니다(minor는 호스트
+      받은 GPU들의 `/dev/nvidia<minor>`만 `666`, 나머지 붙은 GPU는 `000`으로 바꿉니다(minor는 호스트
       `/proc/driver/nvidia/gpus/<PCI>/information`의 `Device Minor`). 그래서 `CUDA_VISIBLE_DEVICES`를 바꿔도 다른 GPU를
       열 수 없습니다. 옮길 때만 대상 GPU를 잠깐 열고(`666`), 옮긴 뒤 원래 GPU를 닫습니다(`000`). 이동이 실패하면 대상을
       다시 닫습니다.
@@ -863,9 +897,9 @@ systemctl status spot.slice --no-pager
   (규칙 1-1 대체). 플러그인은 세션에 GPU 한 장을 고정하지 않고, 처음에는 붙은 GPU 전체를 볼 수 있게 하되 장치 파일 권한은 모두
   닫아 둡니다(규칙 10과 같은 도구. 규칙 10의 내용은 이 절에서 바꾸지 않습니다).
   - **구현에서 정한 것(원문이 모호해서 주인에게 안전한 쪽으로 고름).** 장치를 전부 닫으면 스팟이 GPU 프로세스를 만들 수 없어 감시기가
-    "먼저 쓰기 시작함"을 볼 수 없습니다. 그래서 세션은 **시작 GPU 하나**(몫을 잡지 않는 출발점, `LABGPU_SPOT_GPU`)를 받습니다.
+    "먼저 쓰기 시작함"을 볼 수 없습니다. 그래서 세션은 조각마다 **시작 GPU 하나**(몫을 잡지 않는 출발점, `LABGPU_SPOT_PIECES`)를 받습니다.
     플러그인이 스팟을 받을 수 있는 GPU 중 **남은 몫(돌고 있는 스팟 몫만 셈)이 가장 많은 GPU**를 고르고(같으면 스팟 용량이 큰 쪽,
-    예약 기록 없음), 메모리 상한은 `min(s, 남은 몫) × 스팟 용량`입니다. 받을 수 있는 GPU가 없으면 첫 GPU에 상한 1MiB로 만들어집니다.
+    예약 기록 없음), 메모리 상한은 `min(s, 남은 몫) × 스팟 용량`입니다. 조각이 여럿이면 앞 조각이 둔 GPU의 남은 몫을 뒤 조각이 셉니다. 받을 수 있는 GPU가 없으면 첫 GPU에 상한 1MiB로 만들어집니다.
     감시기는 그 GPU의 장치 파일을 **그 GPU가 스팟을 받을 수 있을 때만**(LENDABLE, 회수 조건 없는 LENT) 열고, 아니면 모두 닫아 둡니다
     (2.12 규칙 10의 재시작 대비 조건에 더함). 빈 스팟의 GPU가 스팟을 못 받게 되거나 돌고 있는 스팟들로 몫이 차면, 감시기가 빈 스팟을
     몫이 남은 같은 모델 GPU로 `Rehome`합니다(체크포인트 없음, 몫을 잡지 않음). 갈 곳이 없으면 그대로 두고, 일을 시작할 때 아래 규칙을 따릅니다.
@@ -970,6 +1004,10 @@ systemctl status spot.slice --no-pager
 | agent 하나가 GPU 종류별 슬롯(`pro6000.shares`, `pro5000l.shares`, `a6000.shares`)을 보고하고, 매니저 `/config/resource-slots/details`(WebUI가 읽는 API)에 이름·단위와 함께 나옴 | 확인 (26.9, 가짜 NVML) |
 | 종류별 세션 생성: 각 세션이 맞는 GPU에 배정되고 CPU·RAM은 공용으로 집계됨, 꽉 찬 종류의 요청은 PENDING | 확인 (26.9, 가짜 NVML) |
 | 분할 할당 시 HAMi-core 환경변수가 맞게 들어감 (96GB의 0.5 → `49152m`, SM 50) | 확인 |
+| 2.12 조각: 1.0 초과 스팟 요청을 `unit` 조각으로 자르기, 조각별 GPU 고르기(큰 조각부터, 남는 몫이 가장 적은 GPU)와 같은 GPU 조각 합치기, `CUDA_VISIBLE_DEVICES` 여러 GPU와 `CUDA_DEVICE_MEMORY_LIMIT_<i>`, `LABGPU_SPOT_PIECES`와 옛 형식 읽기, 조각 단위 이동·멈춤·OOM 오류·되살림·재배치 | 구현됨. 순수 논리와 가짜 NVML/Docker 컨트롤러는 단위 테스트(`tests/test_spot_pieces.py`, `tests/test_spot_move.py`, `tests/test_plugin_integration.py`)로 확인. 실기는 UNVERIFIED |
+| 2.12 조각: 실제 Backend.AI 스팟 세션에서 GPU 여러 장이 `cuda:0`, `cuda:1`로 보이고 GPU마다 HAMi-core 제한이 따로 적용됨, `nvidia-smi` 표시 | UNVERIFIED (네이티브 Linux GPU 노드 필요) |
+| 2.12 조각: 프로세스 하나가 GPU 여러 장을 쓸 때 cuda-checkpoint가 회수된 GPU 하나만 device-map으로 옮기고 나머지 GPU 컨텍스트는 그대로 되살림, 여러 GPU에 걸친 프로세스를 통째로 멈춰 두고 되살림 | UNVERIFIED (2026-09-27 실측은 GPU 한 장짜리 프로세스뿐) |
+| 2.12 조각: 같은 세션 조각 둘이 서로 다른 GPU에 있을 때 한 GPU만 회수되어도 다른 GPU의 프로세스는 멈추지 않고 계속 돎, 장치 파일 권한(`666`/`000`)이 조각 단위로 바뀜 | UNVERIFIED |
 | 2.15 스팟 상태 파일 쓰기와 재개 신호(실제 스팟 세션 안에서 inotify로 받기, 처리기를 건 프로세스만 신호 받기) | UNVERIFIED (단위 테스트만) |
 | 1.14 xdg-open: 세션 안 `gh auth login`이 데스크톱 앱을 거쳐 기본 브라우저로 열림(tmux·ttyd, VS Code 화면 없이) | UNVERIFIED (단위 테스트와 download_single 실측만) |
 | `get_hooks`로 넘긴 `libvgpu.so`가 agent에 의해 마운트되고 `LD_PRELOAD`에 붙음 | 확인 (`/opt/kernel/libbaihook.so:/opt/kernel/libvgpu.so`) |

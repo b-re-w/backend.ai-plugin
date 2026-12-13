@@ -24,13 +24,14 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 log = logging.getLogger("ai.backend.labgpu.spot.ckpt")
 
 MIN_DRIVER_FOR_MOVE = 580
 CONTAINER_CUDA_CHECKPOINT = "/opt/labgpu/cuda-checkpoint"
 EVICT_MARKER = "/tmp/labgpu-spot-evicted"
-# The container env carries HAMi-core (LD_PRELOAD) and a one-GPU CUDA_VISIBLE_DEVICES meant for
+# The container env carries HAMi-core (LD_PRELOAD) and a CUDA_VISIBLE_DEVICES meant for
 # the user's program; cuda-checkpoint itself must run without them.
 CLEAN_ENV = ("env", "-u", "LD_PRELOAD", "-u", "CUDA_VISIBLE_DEVICES")
 
@@ -172,7 +173,7 @@ class CudaCheckpoint:
 
     def gate(self, cid: str, allow: Sequence[int], deny: Sequence[int]) -> None:
         """
-        Device-file permissions inside the container (SPEC 2.12 rule 10): only the GPU the session
+        Device-file permissions inside the container (SPEC 2.12 rule 10): only the GPUs the session
         was given can be opened; the others stay attached for moving but mode 000. As root (the
         files belong to root); a spot user with sudo can undo it, which rule 10's hold still catches.
         """
@@ -180,8 +181,10 @@ class CudaCheckpoint:
         if cmds:
             self.run(cid, "sh", "-c", "; ".join(cmds), user="root")
 
-    def place(self, cid: str, pid: int, order: Sequence[str], size: int) -> None:
-        place(cid, pid, order=order, size=size, run=self.run, identify=self.identify)
+    def place(
+        self, cid: str, pid: int, order: Sequence[str], sizes: Sequence[int], shares: Sequence[float] = ()
+    ) -> None:
+        place(cid, pid, order=order, sizes=sizes, run=self.run, identify=self.identify, shares=shares)
 
     def read_spot_env(self, cid: str, user: str) -> str | None:
         """The spot env file the monitor last wrote in the container, None if there is none."""
@@ -190,12 +193,25 @@ class CudaCheckpoint:
         except CheckpointError:
             return None
 
-    def place_as(self, cid: str, user: str, order: Sequence[str], size: int) -> None:
+    def place_as(
+        self, cid: str, user: str, order: Sequence[str], sizes: Sequence[int], shares: Sequence[float] = ()
+    ) -> None:
         """Like place() for a session with no process to read the user from (SPEC 2.12 rule 1-2)."""
-        place(cid, 0, order=order, size=size, run=self.run, user=user)
+        place(cid, 0, order=order, sizes=sizes, run=self.run, user=user, shares=shares)
 
-    def raise_oom(self, cid: str, pids: Sequence[int], order: Sequence[str], reason: str) -> None:
-        raise_oom(cid, pids, order=order, reason=reason, run=self.run, identify=self.identify)
+    def raise_oom(
+        self,
+        cid: str,
+        pids: Sequence[int],
+        order: Sequence[str],
+        reason: str,
+        limits: Sequence[int] | None = None,
+        shares: Sequence[float] = (),
+    ) -> None:
+        raise_oom(
+            cid, pids, order=order, reason=reason, run=self.run, identify=self.identify,
+            limits=limits, visible=len(shares) or 1, shares=shares,
+        )
 
     def notify_resume(self, cid: str, user: str) -> None:
         notify_resume(cid, user, run=self.run)
@@ -252,27 +268,50 @@ done
 echo "no python in the container" >&2; exit 1"""
 
 
-def spot_env(order: Sequence[str], limits: Sequence[int]) -> str:
+def spot_env(
+    order: Sequence[str], limits: Sequence[int], visible: int = 1, shares: Sequence[float] = ()
+) -> str:
     """
-    What a program started now must see (SPEC 2.12): only the GPU the session currently uses, as
-    cuda:0, and the HAMi-core limit per index (1 MiB for every GPU but that one).
+    What a program started now must see (SPEC 2.12): only the GPUs the session currently holds
+    pieces on (`order[:visible]`, as cuda:0, cuda:1, ...), and the HAMi-core limit per index (1 MiB
+    for every GPU past those). `shares`: each held GPU's share, so a restarted monitor can read the
+    pieces back.
     """
-    lines = [f"CUDA_VISIBLE_DEVICES={order[0]}", f"LABGPU_SPOT_GPU={order[0]}"]
+    held = list(order[:visible])
+    lines = [f"CUDA_VISIBLE_DEVICES={','.join(held)}", f"LABGPU_SPOT_GPU={order[0]}"]
+    if shares and len(shares) == len(held):
+        lines.append("LABGPU_SPOT_PIECES=" + ",".join(f"{u}:{sh:g}" for u, sh in zip(held, shares)))
     lines += [f"CUDA_DEVICE_MEMORY_LIMIT_{i}={max(b // (1 << 20), 1)}m" for i, b in enumerate(limits)]
     return "\n".join(lines) + "\n"
 
 
-def parse_spot_env(text: str) -> tuple[str, bool]:
-    """(GPU the session was last placed on, whether its limit there is 1 MiB) from spot_env() text."""
+class SpotEnv(NamedTuple):
+    gpus: tuple[str, ...]  # GPUs the session was last placed on, in CUDA index order
+    limited: tuple[str, ...]  # those among them whose limit is 1 MiB
+    shares: tuple[tuple[str, float], ...]  # (GPU, share) when the file carries LABGPU_SPOT_PIECES
+
+
+def parse_spot_env(text: str) -> SpotEnv:
+    """What spot_env() wrote: the GPUs held, which of them are at 1 MiB, and their shares (if recorded)."""
     values = dict(line.partition("=")[::2] for line in text.splitlines() if "=" in line)
-    return values.get("LABGPU_SPOT_GPU", ""), values.get("CUDA_DEVICE_MEMORY_LIMIT_0") == "1m"
+    visible = values.get("CUDA_VISIBLE_DEVICES", "") or values.get("LABGPU_SPOT_GPU", "")
+    gpus = tuple(u for u in visible.split(",") if u)
+    limited = tuple(u for i, u in enumerate(gpus) if values.get(f"CUDA_DEVICE_MEMORY_LIMIT_{i}") == "1m")
+    shares: list[tuple[str, float]] = []
+    for item in values.get("LABGPU_SPOT_PIECES", "").split(","):
+        uuid, _, share = item.rpartition(":")
+        try:
+            shares.append((uuid, float(share)))
+        except ValueError:
+            continue
+    return SpotEnv(gpus, limited, tuple(shares))
 
 
 def _hami(
     run: Callable[..., str], cid: str, user: str, limits: Sequence[int], order: Sequence[str],
-    pids: Sequence[int] = (), sig: int = 0, marker: str = "",
+    pids: Sequence[int] = (), sig: int = 0, marker: str = "", visible: int = 1, shares: Sequence[float] = (),
 ) -> None:
-    env_text = spot_env(order, limits) if order else ""
+    env_text = spot_env(order, limits, visible, shares) if order else ""
     run(
         cid, "sh", "-c", _SH, "sh", marker, _PY,
         repr(list(enumerate(limits))), repr(list(pids)), str(sig), env_text, SPOT_ENV_FILE,
@@ -288,20 +327,25 @@ def raise_oom(
     reason: str,
     run: Callable[..., str] | None = None,
     identify: Callable[[int], ProcIdentity] = identify,
+    limits: Sequence[int] | None = None,
+    visible: int = 1,
+    shares: Sequence[float] = (),
 ) -> None:
     """
-    Out-of-memory error in the spot program right now (SPEC 2.12, user decision): every attached
-    GPU's HAMi-core limit drops to 1 MiB so any further allocation fails too, the marker file
-    records why, and OOM_SIGNAL makes the injected handler raise torch.OutOfMemoryError in the
-    main thread. Never kills. `order`: attached GPUs, the one it is on first.
+    Out-of-memory error in the spot program right now (SPEC 2.12, user decision): the HAMi-core
+    limits drop to 1 MiB so any further allocation fails too, the marker file records why, and
+    OOM_SIGNAL makes the injected handler raise torch.OutOfMemoryError in the main thread. Never
+    kills. `order`: held GPUs (`visible` of them, index order) then the other attached ones.
+    `limits`: the limit per index to apply; by default every GPU drops to 1 MiB. With pieces only
+    the reclaimed piece's index drops, the others keep what they have.
     """
     run = run or DockerExec()
     who = {p: identify(p) for p in pids if _exists(p)}
     if not who:
         return
     owner = next(iter(who.values())).user
-    limits = [BLOCKED_BYTES] * max(len(order), 1)
-    _hami(run, cid, owner, limits, order, [w.pid for w in who.values()], OOM_SIGNAL, reason)
+    limits = list(limits) if limits is not None else [BLOCKED_BYTES] * max(len(order), 1)
+    _hami(run, cid, owner, limits, order, [w.pid for w in who.values()], OOM_SIGNAL, reason, visible, shares)
 
 
 def place(
@@ -309,20 +353,23 @@ def place(
     pid: int,
     *,
     order: Sequence[str],
-    size: int,
+    sizes: Sequence[int],
     run: Callable[..., str] | None = None,
     identify: Callable[[int], ProcIdentity] = identify,
     user: str = "",
+    shares: Sequence[float] = (),
 ) -> None:
     """
-    After a move or restore: cuda:0 (the GPU it now runs on, `order[0]`) gets `size` bytes and
-    every other attached GPU, including the one handed back to its owner, 1 MiB (SPEC 2.12).
-    `user` ("uid:gid") instead of reading it from `pid`, for a session with no GPU process.
+    After a move or restore: the held GPUs (`order[:len(sizes)]`, cuda:0, cuda:1, ...) get `sizes`
+    bytes each and every other attached GPU, including the one handed back to its owner, 1 MiB
+    (SPEC 2.12). `user` ("uid:gid") instead of reading it from `pid`, for a session with no GPU
+    process. `shares`: the share of each held GPU, recorded in the env file.
     """
     run = run or DockerExec()
     # Whole MiB: the env file says "<n>m", and HAMi-core compares it with the shared value.
-    limits = [max(size // BLOCKED_BYTES * BLOCKED_BYTES, BLOCKED_BYTES)] + [BLOCKED_BYTES] * (len(order) - 1)
-    _hami(run, cid, user or identify(pid).user, limits, order)
+    limits = [max(b // BLOCKED_BYTES * BLOCKED_BYTES, BLOCKED_BYTES) for b in sizes]
+    limits += [BLOCKED_BYTES] * (len(order) - len(limits))
+    _hami(run, cid, user or identify(pid).user, limits, order, visible=len(sizes), shares=shares)
 
 
 # Runs inside the container as the session user: signal every process that catches the resume

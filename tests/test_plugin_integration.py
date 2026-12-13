@@ -292,7 +292,8 @@ def test_spot_plugin_capacity_follows_the_monitor(fake_primary, tmp_path):
     assert env["LABGPU_SPOT"] == "1" and env["LABGPU_SPOT_SHARE"] == "0.5"
     assert env["LABGPU_SPOT_UUIDS"] == "GPU-p6000-1,GPU-p6000-2"
     # The lendable GPU is cuda:0 with half its spot capacity; the other one is capped at 1 MiB.
-    assert env["LABGPU_SPOT_GPU"] == "GPU-p6000-2"
+    assert env["LABGPU_SPOT_PIECES"] == "GPU-p6000-2:0.5" and env["LABGPU_SPOT_UNIT"] == "1"
+    assert "LABGPU_SPOT_GPU" not in env
     assert env["CUDA_VISIBLE_DEVICES"] == "GPU-p6000-2"  # only the chosen GPU
     assert env["CUDA_DEVICE_MEMORY_LIMIT_0"] == "40960m"
     assert env["LABGPU_SPOT_CAP"] == "40960"  # what the monitor compares with share x capacity
@@ -380,3 +381,57 @@ def test_spot_plugin_pool_mode_allows_more_sessions_than_gpus(fake_primary, tmp_
     plain = init_plugin(SpotSlotPlugin1, fake_primary, key="pro6000-spot", model_pattern="*PRO 6000*",
                         spot_status_path=str(status), monitor_enabled="false")
     assert plain.pool is None and asyncio.run(plain.available_slots()) == {slot: Decimal(0)}
+
+
+def _lendable_status(tmp_path, spot_shares=(0.0, 0.0)):
+    import time
+
+    path = tmp_path / "status.json"
+    path.write_text(json.dumps({"updated_at": time.time(), "gpus": [
+        {"uuid": f"GPU-p6000-{i + 1}", "state": "LENDABLE", "lendable_memory": 80 * 2**30,
+         "spot_share": share, "spot_capacity": 80 * 2**30}
+        for i, share in enumerate(spot_shares)
+    ]}))
+    return path
+
+
+def test_spot_request_over_one_gpu_is_cut_into_pieces(fake_primary, tmp_path):
+    from labgpu.accelerator.spot_plugin import SpotSlotPlugin1
+
+    status = _lendable_status(tmp_path)
+    spot = init_plugin(SpotSlotPlugin1, fake_primary, key="pro6000-spot", model_pattern="*PRO 6000*",
+                       spot_status_path=str(status), monitor_enabled="false")
+    slot = SlotName("pro6000-spot.shares")
+    amap = asyncio.run(spot.create_alloc_map())
+    env = env_of(asyncio.run(spot.generate_docker_args(None, amap.allocate({slot: Decimal("1.5")}))))
+    # unit 1.0: 1.0 + 0.5, each piece on its own GPU, largest share first as cuda:0
+    assert env["LABGPU_SPOT_PIECES"] == "GPU-p6000-1:1,GPU-p6000-2:0.5"
+    assert env["LABGPU_SPOT_SHARE"] == "1.5" and env["LABGPU_SPOT_UNIT"] == "1"
+    assert env["CUDA_VISIBLE_DEVICES"] == "GPU-p6000-1,GPU-p6000-2"
+    assert env["CUDA_DEVICE_MEMORY_LIMIT_0"] == "81920m" and env["CUDA_DEVICE_MEMORY_LIMIT_1"] == "40960m"
+    assert env["LABGPU_SPOT_CAPS"] == "81920,40960" and env["LABGPU_SPOT_UUIDS"] == "GPU-p6000-1,GPU-p6000-2"
+    assert "CUDA_DEVICE_MEMORY_LIMIT_2" not in env  # the model has no other GPU here
+
+
+def test_spot_unit_pieces_merge_on_one_gpu_and_the_rest_stay_attached(fake_primary, tmp_path):
+    from labgpu.accelerator.spot_plugin import SpotSlotPlugin1
+
+    status = _lendable_status(tmp_path, spot_shares=(0.5, 0.0))
+    spot = init_plugin(SpotSlotPlugin1, fake_primary, key="pro6000-spot", model_pattern="*PRO 6000*",
+                       spot_status_path=str(status), monitor_enabled="false", unit="0.25")
+    assert spot.unit == Decimal("0.25")
+    amap = asyncio.run(spot.create_alloc_map())
+    env = env_of(asyncio.run(spot.generate_docker_args(None, amap.allocate({SlotName("pro6000-spot.shares"): Decimal("0.5")}))))
+    # two 0.25 pieces both fit GPU 1 (0.5 left, the fullest fit): one merged piece of 0.5
+    assert env["LABGPU_SPOT_PIECES"] == "GPU-p6000-1:0.5" and env["LABGPU_SPOT_UNIT"] == "0.25"
+    assert env["CUDA_VISIBLE_DEVICES"] == "GPU-p6000-1"
+    assert env["CUDA_DEVICE_MEMORY_LIMIT_0"] == "40960m" and env["CUDA_DEVICE_MEMORY_LIMIT_1"] == "1m"
+
+
+def test_bad_spot_unit_falls_back_to_one(fake_primary, tmp_path):
+    from labgpu.accelerator.spot_plugin import SpotSlotPlugin1
+
+    for bad in ("0", "1.5", "0.333", "abc", "-1"):
+        spot = init_plugin(SpotSlotPlugin1, fake_primary, key="pro6000-spot", model_pattern="*PRO 6000*",
+                           spot_status_path=str(tmp_path / "s.json"), monitor_enabled="false", unit=bad)
+        assert spot.unit == Decimal(1), bad

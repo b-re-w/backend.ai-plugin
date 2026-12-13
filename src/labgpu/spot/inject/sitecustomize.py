@@ -44,15 +44,15 @@ def _install():
 
 
 _ENV_FILE = "/tmp/labgpu-spot-env"
-_ENV_KEYS = ("CUDA_VISIBLE_DEVICES", "LABGPU_SPOT_GPU")
+_ENV_KEYS = ("CUDA_VISIBLE_DEVICES", "LABGPU_SPOT_GPU", "LABGPU_SPOT_PIECES")
 
 
 def _follow_moves():
     """
     After the monitor moved this session to another GPU, the container's own environment still
-    names the first GPU as cuda:0, and that GPU may be its owner's again. The monitor writes the
+    names the GPUs it was created with, and one of them may be its owner's again. The monitor writes the
     order and limits in force to _ENV_FILE; a program started now takes them before CUDA starts,
-    so its cuda:0 is the GPU the session really has and every other GPU stays at 1 MiB.
+    so its cuda devices are the GPUs the session really holds and every other GPU stays at 1 MiB.
     """
     try:
         with open(_ENV_FILE) as f:

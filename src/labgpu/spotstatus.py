@@ -7,10 +7,14 @@ Pure module: no Backend.AI, NVML, or Docker imports.
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 
+from .sizes import MiB
+
+BLOCKED_LIMIT = "1m"  # HAMi-core limit for GPUs the session must not use (0 would mean unlimited)
 STATUS_FILE = "status.json"  # inside the monitor state dir (SPEC 2.9.1)
 DEFAULT_MAX_AGE = 60.0
 
@@ -205,7 +209,10 @@ def pool_slots(own_uuids: Collection[str], status: Mapping[str, GpuLending] | No
 
 
 def pick_idle_gpu(
-    own_uuids: Iterable[str], status: Mapping[str, GpuLending] | None, share: float = 1.0
+    own_uuids: Iterable[str],
+    status: Mapping[str, GpuLending] | None,
+    share: float = 1.0,
+    taken: Mapping[str, float] | None = None,
 ) -> tuple[str, int, float] | None:
     """
     Pool mode (SPEC 2.16.4): the GPU a new spot session starts out on. No share is reserved there,
@@ -216,7 +223,7 @@ def pick_idle_gpu(
     """
     if status is None:
         return None
-    rooms = _rooms(own_uuids, status, {})
+    rooms = _rooms(own_uuids, status, taken or {})
     if not rooms:
         return None
     u, left, capacity = max(rooms, key=lambda r: (r[1], r[2]))
@@ -265,6 +272,117 @@ def roomiest_spot_gpu(
         return None
     u, left, capacity = max(rooms, key=lambda r: (r[1], r[2]))
     return u, capacity, left
+
+
+def split_pieces(share: Decimal, unit: Decimal) -> list[Decimal]:
+    """
+    A spot request cut into pieces of `unit` plus one smaller remainder piece (SPEC 2.12): 1.5 with
+    unit 1.0 is 1.0 + 0.5, with unit 0.5 it is 0.5 x 3. An invalid unit means 1.0. Decimal throughout:
+    the amounts are Backend.AI slot amounts.
+    """
+    if share <= 0:
+        return []
+    if not 0 < unit <= 1:
+        unit = Decimal(1)
+    whole, rest = divmod(share, unit)
+    pieces = [unit] * int(whole)
+    if rest > 0:
+        pieces.append(rest)
+    return pieces
+
+
+@dataclass(frozen=True)
+class PiecePlacement:
+    uuid: str  # "" when no GPU can host the piece at all
+    share: Decimal  # what it got: below `requested` on a fragmented GPU
+    requested: Decimal
+    cap: int  # memory limit in bytes: its share of that GPU's spot capacity (0: hard cap, nothing can host it)
+
+
+def pick_spot_pieces(
+    own_uuids: Iterable[str],
+    status: Mapping[str, GpuLending] | None,
+    pieces: Iterable[Decimal],
+    taken: Mapping[str, float] | None = None,
+) -> list[PiecePlacement]:
+    """
+    The GPU of each piece of a new spot session (SPEC 2.12), largest piece first. A piece goes to
+    the GPU that is LENDABLE or LENT with room for it (after `taken`, shares this plugin just
+    handed out, and the pieces already placed in this call) and is left fullest, ties to the larger
+    spot capacity. A piece no GPU has room for (fragmented) goes to the GPU with the most room and
+    gets only that room; with no hosting GPU at all it gets uuid "". Results come in the order
+    pieces were placed (largest first); pieces on the same GPU are not merged here.
+    """
+    ordered = sorted(pieces, reverse=True)
+    if status is None:
+        return [PiecePlacement("", Decimal(0), p, 0) for p in ordered]
+    rooms = {u: (left, cap) for u, left, cap in _rooms(own_uuids, status, taken or {})}
+    given: dict[str, float] = {}
+
+    def left(u: str) -> float:
+        return rooms[u][0] - given.get(u, 0.0)
+
+    out: list[PiecePlacement] = []
+    for p in ordered:
+        want = float(p)
+        fits = [u for u in rooms if left(u) + 1e-6 >= want]
+        if fits:
+            u = min(fits, key=lambda u: (left(u) - want, -rooms[u][1]))
+            give = p
+        else:
+            roomy = [u for u in rooms if left(u) > 1e-6]
+            u = max(roomy, key=lambda u: (left(u), rooms[u][1])) if roomy else ""
+            give = Decimal(int(left(u) * 100 + 1e-6)) / 100 if u else Decimal(0)
+            if give <= 0:
+                u, give = "", Decimal(0)
+        if u:
+            given[u] = given.get(u, 0.0) + float(give)
+        out.append(PiecePlacement(u, give, p, int(rooms[u][1] * float(give)) if u else 0))
+    return out
+
+
+def merge_placements(placed: Iterable[PiecePlacement]) -> list[PiecePlacement]:
+    """
+    Pieces on the same GPU become one (their shares and limits add up, the share at most 1); largest
+    share first, ties in placing order.
+    """
+    merged: dict[str, PiecePlacement] = {}
+    for p in placed:
+        old = merged.get(p.uuid)
+        merged[p.uuid] = p if old is None else PiecePlacement(
+            p.uuid, min(old.share + p.share, Decimal(1)), old.requested + p.requested, old.cap + p.cap
+        )
+    return sorted(merged.values(), key=lambda p: -p.share)
+
+
+def piece_env(
+    placed: Sequence[PiecePlacement], all_uuids: Sequence[str], unit: Decimal, total: Decimal
+) -> dict[str, str]:
+    """
+    The env a new spot container gets for its pieces (SPEC 2.12): the GPUs holding pieces are the
+    only ones CUDA sees (largest share first, cuda:0, cuda:1, ...), each limited to its share of
+    its spot capacity; every other attached GPU follows at 1 MiB. `placed` is merged and sorted.
+    """
+    held = [p.uuid for p in placed]
+    order = held + [u for u in all_uuids if u not in held]
+    mib = [max(p.cap // MiB, 1) for p in placed]
+    env = {
+        "LABGPU_SPOT_PIECES": ",".join(f"{p.uuid}:{format_share(p.share)}" for p in placed),
+        "LABGPU_SPOT_UNIT": format_share(unit),
+        "LABGPU_SPOT_SHARE": format_share(total),
+        # Below share x capacity on a fragmented GPU; the monitor raises it once there is room.
+        "LABGPU_SPOT_CAP": str(mib[0] if mib else 1),
+        "LABGPU_SPOT_CAPS": ",".join(str(m) for m in mib),
+        "CUDA_VISIBLE_DEVICES": ",".join(held),
+    }
+    for i in range(len(order)):
+        env[f"CUDA_DEVICE_MEMORY_LIMIT_{i}"] = f"{mib[i]}m" if i < len(mib) else BLOCKED_LIMIT
+    return env
+
+
+def format_share(share: Decimal) -> str:
+    """A share as plain decimal text ("0.5", "1", "10"), the form the env variables carry."""
+    return format(share.normalize(), "f")
 
 
 def uuids_from_env(env: Iterable[str], name: str = "LABGPU_DEVICE_UUIDS") -> list[str]:

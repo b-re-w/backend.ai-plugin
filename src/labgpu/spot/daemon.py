@@ -12,7 +12,7 @@ import os
 import signal
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -25,8 +25,10 @@ from ..procmap import pid_in_container
 from .ckpt import (
     OOM_SIGNAL,
     STATE_FILE_NAME,
+    BLOCKED_BYTES,
     CheckpointError,
     CudaCheckpoint,
+    SpotEnv,
     device_minor,
     has_handler,
     parse_spot_env,
@@ -77,13 +79,14 @@ class ParkedRecord:
     hold: bool = False  # taken off a GPU it was not given: never restored automatically
 
     def to_json(self) -> dict:
-        return {**asdict(self.spot), "allowed": list(self.spot.allowed), "pids": list(self.pids),
-                "memory": self.memory, "hold": self.hold}
+        return {**asdict(self.spot), "allowed": list(self.spot.allowed), "others": list(self.spot.others),
+                "span": list(self.spot.span), "pids": list(self.pids), "memory": self.memory, "hold": self.hold}
 
     @classmethod
     def from_json(cls, d: dict) -> ParkedRecord:
         spot = ParkedSpot(
-            d["container_id"], d["src"], tuple(d["allowed"]), float(d["since"]), float(d.get("share", 1.0))
+            d["container_id"], d["src"], tuple(d["allowed"]), float(d["since"]), float(d.get("share", 1.0)),
+            tuple(d.get("others") or ()), tuple(d.get("span") or ()),
         )
         return cls(spot, tuple(int(p) for p in d["pids"]), int(d["memory"]), bool(d.get("hold")))
 
@@ -93,7 +96,7 @@ class Gate:
     """Internal operation: set a spot container's device-file permissions."""
 
     container_id: str
-    gpu: str
+    gpus: tuple[str, ...]  # the GPUs whose device files stay open
 
 
 class Controller:
@@ -124,23 +127,24 @@ class Controller:
         self.spot_seen: dict[tuple[str, str], float] = {}  # (container, gpu) -> first seen
         self.first_seen: dict[str, float] = {}  # spot container -> when the monitor first listed it
         self.spot_info: dict[str, SpotContainer] = {}
-        self.parked: dict[str, ParkedRecord] = {}
+        self.parked: dict[tuple[str, str], ParkedRecord] = {}  # (container, reclaimed GPU) -> its parked processes
         self.busy: dict[str, str] = {}  # container -> operation in flight
-        self.oomed: dict[str, float] = {}  # container -> when its program got the out-of-memory error
-        self.assigned: dict[str, str] = {}  # container -> the GPU it was given (and moved to)
+        self.oomed: dict[tuple[str, str], float] = {}  # (container, GPU) -> when its program got the error
+        # container -> (GPU, share) of each piece it was given (and moved to), in CUDA index order
+        self.received: dict[str, list[tuple[str, float]]] = {}
         self.held: dict[str, ParkedRecord] = {}  # processes caught on GPUs they were not given
-        self.gated: dict[str, str] = {}  # container -> the GPU its device files are opened for
+        self.gated: dict[str, str] = {}  # container -> the GPUs its device files are opened for (sorted, comma-joined)
         self.minors: dict[str, int | None] = {}  # GPU uuid -> /dev/nvidia<minor>
-        self.caps: dict[str, int] = {}  # container -> memory limit last applied by the monitor, bytes
-        self.limited: set[str] = set()  # containers whose limits an out-of-memory error dropped to 1 MiB
-        self.waiting_since: dict[str, float] = {}  # idle spot sessions waiting for a GPU to be rehomed on
-        self.lost_gpu: set[str] = set()  # parked sessions whose record was pruned: no GPU until a Rehome
+        self.caps: dict[str, dict[str, int]] = {}  # container -> GPU -> memory limit last applied by the monitor, bytes
+        self.limited_gpus: dict[str, set[str]] = {}  # container -> GPUs whose limit an out-of-memory error dropped to 1 MiB
+        self.waiting_since: dict[str, float] = {}  # sessions with an idle piece waiting for a GPU to be rehomed on
+        self.lost_gpu: set[tuple[str, str]] = set()  # (container, GPU) of parked pieces whose record was pruned: closed until a Rehome
         self.published: dict[str, str] = {}  # container -> state last written to its state file (SPEC 2.15)
         self._resume: dict | None = None  # saved judgement to carry on from at the first tick (SPEC 2.10)
         self._inspected: set[str] = set()  # spot containers whose env file was read (or is being read)
-        self._found: dict[str, tuple[str, bool]] = {}  # container -> (GPU, limited) from its env file
+        self._found: dict[str, SpotEnv] = {}  # container -> what its env file says
         self._lock = threading.Lock()
-        self._done: list[tuple[Action, bool, ParkedRecord | None]] = []
+        self._done: list[tuple[Action, bool, ParkedRecord | None, tuple[str, ...] | None]] = []
         self.checkpointer = checkpointer
         self.handler_check = handler_check or (lambda pid: has_handler(pid, OOM_SIGNAL))
         self.pid_check = pid_check or pid_in_container
@@ -156,6 +160,16 @@ class Controller:
         self.workers = workers or ThreadPoolExecutor(max_workers=4, thread_name_prefix="spot-op")
         self._parked_path = cfg.controller.state_dir / "parked.json"
         self._state_path = cfg.controller.state_dir / "monitor.json"
+
+    @property
+    def assigned(self) -> dict[str, str]:
+        """container -> the first GPU it holds a piece on (the one-piece view of `received`)."""
+        return {cid: pieces[0][0] for cid, pieces in self.received.items() if pieces}
+
+    @property
+    def limited(self) -> set[str]:
+        """Containers with at least one piece whose limit an out-of-memory error dropped to 1 MiB."""
+        return {cid for cid, gpus in self.limited_gpus.items() if gpus}
 
     # ---- setup ----
 
@@ -185,9 +199,11 @@ class Controller:
         state = {
             "saved_at": now,
             "gpus": {u: t.snapshot(now) for u, t in self.trackers.items()},
-            "assigned": dict(self.assigned),
-            "caps": dict(self.caps),
+            "assigned": self.assigned,
+            "pieces": {cid: [[g, sh] for g, sh in pieces] for cid, pieces in self.received.items()},
+            "caps": {cid: dict(caps) for cid, caps in self.caps.items()},
             "limited": sorted(self.limited),
+            "limited_gpus": {cid: sorted(gpus) for cid, gpus in self.limited_gpus.items() if gpus},
         }
         try:
             tmp = self._state_path.with_suffix(".tmp")
@@ -207,18 +223,27 @@ class Controller:
             return None
         log.warning("resuming the monitor state saved %.0fs ago", age)
         for cid, gpu in (saved.get("assigned") or {}).items():
-            if cid in live:
-                self.assigned[cid] = str(gpu)
+            if cid in live:  # saved before pieces existed: one piece
+                self.received[cid] = [(str(gpu), self._share(cid))]
+        for cid, pieces in (saved.get("pieces") or {}).items():
+            if cid in live and pieces:
+                self.received[cid] = [(str(g), float(sh)) for g, sh in pieces]
         for cid, cap in (saved.get("caps") or {}).items():
+            if cid in live and self.received.get(cid):
+                caps = cap if isinstance(cap, dict) else {self.received[cid][0][0]: cap}
+                self.caps[cid] = {str(g): int(b) for g, b in caps.items()}
+        for cid, gpus in (saved.get("limited_gpus") or {}).items():
             if cid in live:
-                self.caps[cid] = int(cap)
-        self.limited.update(c for c in saved.get("limited") or () if c in live)
+                self.limited_gpus[cid] = {str(g) for g in gpus}
+        for cid in saved.get("limited") or ():
+            if cid in live and not self.limited_gpus.get(cid) and self.received.get(cid):
+                self.limited_gpus[cid] = {self.received[cid][0][0]}  # saved before pieces existed
         return saved.get("gpus") or {}
 
     def _load_parked(self) -> None:
         try:
             records = [ParkedRecord.from_json(d) for d in json.loads(self._parked_path.read_text())]
-            self.parked = {r.spot.container_id: r for r in records if not r.hold}
+            self.parked = {(r.spot.container_id, r.spot.src): r for r in records if not r.hold}
             self.held = {r.spot.container_id: r for r in records if r.hold}
         except (OSError, ValueError, KeyError, TypeError):
             self.parked, self.held = {}, {}
@@ -247,26 +272,18 @@ class Controller:
             self.first_seen.setdefault(s.id, now)
         for cid in [c for c in self.first_seen if c not in self.spot_info]:
             del self.first_seen[cid]
-        unknown = [s for s in spots if s.id not in self.assigned and s.id not in self._inspected]
+        unknown = [s for s in spots if s.id not in self.received and s.id not in self._inspected]
         for s in spots:
-            if s.gpu:
-                self.assigned.setdefault(s.id, s.gpu)
+            if s.held_pieces():
+                self.received.setdefault(s.id, list(s.held_pieces()))
         for s in unknown:
             self._inspect(s)
         self._inspected &= set(self.spot_info)
         self._apply_found()
-        for cid in [c for c in self.assigned if c not in self.spot_info]:
-            del self.assigned[cid]
-        for cid in [c for c in self.held if c not in self.spot_info]:
-            del self.held[cid]
-        for cid in [c for c in self.gated if c not in self.spot_info]:
-            del self.gated[cid]
-        for cid in [c for c in self.caps if c not in self.spot_info]:
-            del self.caps[cid]
-        self.limited &= set(self.spot_info)
-        for cid in [c for c in self.waiting_since if c not in self.spot_info]:
-            del self.waiting_since[cid]
-        self.lost_gpu &= set(self.spot_info)
+        for registry in (self.received, self.held, self.gated, self.caps, self.limited_gpus, self.waiting_since):
+            for cid in [c for c in registry if c not in self.spot_info]:
+                del registry[cid]
+        self.lost_gpu = {(c, g) for c, g in self.lost_gpu if c in self.spot_info}
         observations = self._observe(now, owners, spots, docker_ok)
         self.last_obs = {o.uuid: o for o in observations}
         busy_gpus = self._busy_gpus()
@@ -338,19 +355,26 @@ class Controller:
             self.spot_seen[key] = now
         for key in set(self.spot_seen) - seen:
             del self.spot_seen[key]
-        return [
-            RunningSpot(
+        running: list[RunningSpot] = []
+        for cid, gs in gpus_of.items():
+            handler: dict[int, bool] = {}
+            ready = frozenset(
+                g for g in gs
+                if any(handler.setdefault(pid, self.handler_check(pid)) for pid in self._pids_on(cid, g))
+            )
+            running.append(RunningSpot(
                 cid,
                 frozenset(gs),
                 self.spot_info[cid].uuids if cid in self.spot_info else tuple(gs),
                 min(self.spot_seen[(cid, g)] for g in gs),
-                oom_ready=any(self.handler_check(pid) for pid in self._pids_on(cid, None)),
+                oom_ready=bool(ready),
                 assigned=self.assigned.get(cid),
                 share=self._share(cid),
-                short=len(gs) == 1 and self._short(cid, next(iter(gs))),
-            )
-            for cid, gs in gpus_of.items()
-        ]
+                pieces=tuple(self.received.get(cid, ())),
+                short_gpus=frozenset(g for g in gs if self._short(cid, g)),
+                ready_gpus=ready,
+            ))
+        return running
 
     def _inspect(self, s: SpotContainer) -> None:
         """
@@ -378,43 +402,77 @@ class Controller:
     def _apply_found(self) -> None:
         with self._lock:
             found, self._found = self._found, {}
-        for cid, (gpu, limited) in found.items():
+        for cid, env in found.items():
             info = self.spot_info.get(cid)
             if info is None:
                 continue
-            if gpu and gpu in info.uuids:
-                self.assigned[cid] = gpu
-            if limited:
-                self.limited.add(cid)
-                log.warning("spot %s: its memory limit is 1 MiB from an earlier out-of-memory error", cid[:12])
+            gpus = [g for g in env.gpus if g in info.uuids]
+            if gpus:
+                recorded, declared = dict(env.shares), dict(info.held_pieces())
+                self.received[cid] = [
+                    (g, recorded.get(g) or declared.get(g) or min(info.share / len(gpus), 1.0)) for g in gpus
+                ]
+            for g in env.limited:
+                if g in gpus:
+                    self.limited_gpus.setdefault(cid, set()).add(g)
+                    log.warning(
+                        "spot %s: its memory limit on %s is 1 MiB from an earlier out-of-memory error", cid[:12], g
+                    )
 
     def _idle_spots(self) -> list[IdleSpot]:
-        """Spot sessions with no GPU process yet (SPEC 2.12 rules 1-1, 1-2)."""
-        on_gpu = {c for o in self.last_obs.values() for c in o.spot_containers}
-        return [
-            IdleSpot(cid, gpu, self.spot_info[cid].uuids, self._share(cid), cid in self.limited)
-            for cid in sorted(self.spot_info)
-            if (gpu := self.assigned.get(cid))
-            and cid not in on_gpu and cid not in self.parked and cid not in self.held
-        ]
+        """Pieces with no GPU process of their session on their GPU yet (SPEC 2.12 rules 1-1, 1-2)."""
+        out: list[IdleSpot] = []
+        for cid in sorted(self.spot_info):
+            pieces = self.received.get(cid)
+            if not pieces or cid in self.held:
+                continue
+            on = self._gpus_of(cid)
+            parked = self._parked_gpus(cid)
+            gpus = tuple(g for g, _ in pieces)
+            for gpu, share in pieces:
+                if gpu not in on and gpu not in parked:
+                    out.append(IdleSpot(
+                        cid, gpu, self.spot_info[cid].uuids, share, gpu in self.limited_gpus.get(cid, ()),
+                        tuple(g for g in gpus if g != gpu),
+                    ))
+        return out
 
     def _idle(self) -> dict[str, list[str]]:
-        """Spot sessions with no GPU process that keep their share on the GPU they were given."""
+        """Idle pieces that keep their share on the GPU they were given, per GPU."""
         out: dict[str, list[str]] = {}
         for i in self._idle_spots():
             if idle_stays(i, self.last_verdicts):
                 out.setdefault(i.assigned, []).append(i.container_id)
         return out
 
+    def _gpus_of(self, cid: str) -> set[str]:
+        """The GPUs where the session has a process right now."""
+        return {o.uuid for o in self.last_obs.values() if cid in o.spot_containers}
+
+    def _parked_gpus(self, cid: str, skip: tuple[str, str] | None = None) -> set[str]:
+        """The GPUs of the session's parked pieces: the reclaimed ones and the others its parked processes used."""
+        return {
+            g for (c, src), r in self.parked.items() if c == cid and (c, src) != skip for g in (src, *r.spot.span)
+        }
+
     def _short(self, cid: str, gpu: str) -> bool:
         """Its limit is clearly below share x capacity (fragmented placement), so raise it when possible."""
-        applied = self.caps.get(cid) or (self.spot_info[cid].cap if cid in self.spot_info else 0)
+        info = self.spot_info.get(cid)
+        applied = self.caps.get(cid, {}).get(gpu) or (info.cap_of(gpu) if info is not None else 0)
         full = self._cap(cid, gpu)
         return bool(applied) and applied < full * 0.95
 
     def _share(self, cid: str) -> float:
+        """What the session holds in GPUs in total (one GPU = 1)."""
         info = self.spot_info.get(cid)
         return info.share if info is not None else 1.0
+
+    def _piece(self, cid: str, gpu: str) -> float:
+        """The share of the piece it holds on `gpu` (the whole amount, up to 1, for a GPU it was not given)."""
+        for g, share in self.received.get(cid, ()):
+            if g == gpu:
+                return share
+        return min(self._share(cid), 1.0)
 
     def _pids_on(self, cid: str, gpu: str | None) -> tuple[int, ...]:
         # A process with contexts on two GPUs is listed once.
@@ -435,15 +493,15 @@ class Controller:
     def _place(self, now: float, spots: list[SpotContainer]) -> None:
         # Parked sessions whose container is gone need nothing more.
         live = {s.id for s in spots}
-        for cid in [c for c in self.parked if c not in live and c not in self.busy]:
-            log.info("parked spot %s is gone", cid[:12])
-            del self.parked[cid]
+        for key in [k for k in self.parked if k[0] not in live and k[0] not in self.busy]:
+            log.info("parked spot %s is gone", key[0][:12])
+            del self.parked[key]
             self._save_parked()
         self._prune_parked()
-        # Forget the OOM time of sessions that left their GPU (moved, parked, or finished).
-        on_gpu = {c for o in self.last_obs.values() for c in o.spot_containers}
-        for c in [c for c in self.oomed if c not in on_gpu and c not in self.busy]:
-            del self.oomed[c]
+        # Forget the OOM time of pieces that left their GPU (moved, parked, or finished).
+        on_gpu = {(c, o.uuid) for o in self.last_obs.values() for c in o.spot_containers}
+        for key in [k for k in self.oomed if k not in on_gpu and k[0] not in self.busy]:
+            del self.oomed[key]
         actions = plan(
             self.last_verdicts,
             self._running(now),
@@ -495,7 +553,8 @@ class Controller:
         """Drop recorded processes that ended (or whose PID was reused) while parked (SPEC 2.12 rule 5-1)."""
         changed = False
         for records in (self.parked, self.held):
-            for cid, record in list(records.items()):
+            for key, record in list(records.items()):
+                cid = record.spot.container_id
                 if cid in self.busy:
                     continue
                 alive = tuple(p for p in record.pids if self.pid_check(p, cid))
@@ -505,13 +564,13 @@ class Controller:
                 gone = tuple(p for p in record.pids if p not in alive)
                 if alive:
                     log.info("spot %s: parked pids %s ended, keeping %s", cid[:12], gone, alive)
-                    records[cid] = replace(record, pids=alive)
+                    records[key] = replace(record, pids=alive)
                 else:
                     log.info("spot %s: every parked pid %s ended, forgetting the record", cid[:12], gone)
-                    del records[cid]
+                    del records[key]
                     if records is self.parked:
                         # It has no GPU any more; the GPU it was given may be the owner's by now.
-                        self.lost_gpu.add(cid)
+                        self.lost_gpu.add((cid, record.spot.src))
         if changed:
             self._save_parked()
 
@@ -523,114 +582,150 @@ class Controller:
             self.checkpointer.gate(cid, a, d)
 
     @contextmanager
-    def _all_open(self, cid: str, visible: Sequence[str]) -> Iterator[SimpleNamespace]:
+    def _all_open(self, cid: str, visible: Sequence[str], keep: Sequence[str] = ()) -> Iterator[SimpleNamespace]:
         """
         Every attached device open while cuda-checkpoint works on the session: it needs the GPUs
         the process has used at checkpoint time and both source and target at restore time
         (2026-09-27 Primary measurement; the session user is subject to file permissions). On the
-        way out, success or not, only `end.state` stays open ("" = none) (SPEC 2.12 rule 10).
+        way out, success or not, only `end.keep` stays open (empty = none; start it at the GPUs
+        open before, and set it to the GPUs open after once the operation worked) (SPEC 2.12 rule 10).
         """
-        end = SimpleNamespace(state="")
+        end = SimpleNamespace(keep=list(keep))
         self._gate(cid, allow=list(visible))
         try:
             yield end
         finally:
-            keep = [end.state] if end.state else []
-            self._gate(cid, allow=keep, deny=[u for u in visible if u not in keep])
+            self._gate(cid, allow=end.keep, deny=[u for u in visible if u not in end.keep])
+
+    def _open_set(
+        self,
+        cid: str,
+        received: Sequence[tuple[str, float]] | None = None,
+        parked: Collection[str] | None = None,
+    ) -> tuple[str, ...]:
+        """
+        The GPUs whose device files a spot container may have open (SPEC 2.12 rule 10): those of
+        its pieces, but not those of a parked piece (nothing may start on the GPU just handed back
+        to its owner), nor one whose parked record was pruned until a Rehome places it. A GPU it has
+        no process on is opened only while it can host spot (fail safe: the owner's GPU, or an
+        unknown one, stays closed even for a session with no process). `received` and `parked`
+        override the current state, for what it will be after an operation.
+        """
+        pieces = self.received.get(cid, []) if received is None else received
+        parked = self._parked_gpus(cid) if parked is None else parked
+        on = self._gpus_of(cid)
+        out: list[str] = []
+        for gpu, _ in pieces:
+            if gpu in parked or (cid, gpu) in self.lost_gpu:
+                continue
+            if gpu not in on and cid not in self.held:
+                # No GPU process there, and its GPU is the owner's right now (or unknown). `lost_gpu` is
+                # in memory only, so after a monitor restart a session that lost its GPU looks new:
+                # open nothing until a Rehome, Restore, or Move places it, or the GPU is free.
+                if not self._may_open(gpu):
+                    continue
+                if self.pool is not None and not can_host(self.last_verdicts.get(gpu)):
+                    # Pool mode creates sessions even when no GPU is lendable (SPEC 2.16.5): an idle
+                    # one keeps every device closed until a Rehome opens a GPU that can host it.
+                    continue
+            out.append(gpu)
+        return tuple(out)
 
     def _gate_new(self, spots: list[SpotContainer]) -> None:
         """
-        A spot container can open only the GPU it was given, from the first time it is seen; a
-        parked one (no GPU at all) none of them, so nothing new starts on the owner's GPU. A parked
-        session whose record was pruned (its process ended) and now waits to be rehomed has no GPU
-        either: its old `assigned` GPU may be the one the owner reclaimed, so every device stays
-        closed until a Rehome opens its destination.
+        A spot container can open only the GPUs it was given, from the first time it is seen (see
+        `_open_set`); a parked one's GPU not at all.
         """
-        on_gpu = {c for o in self.last_obs.values() for c in o.spot_containers}
         for s in spots:
-            gpu = "" if s.id in self.parked or s.id in self.lost_gpu else self.assigned.get(s.id)
-            if gpu and s.id not in on_gpu and s.id not in self.held and not self._may_open(gpu):
-                # No GPU process, and its GPU is the owner's right now (or unknown). `lost_gpu` is
-                # in memory only, so after a monitor restart a session that lost its GPU looks new:
-                # open nothing until a Rehome, Restore, or Move places it, or the GPU is free.
-                gpu = ""
-            if (
-                self.pool is not None
-                and gpu
-                and s.id not in on_gpu
-                and s.id not in self.held
-                and not can_host(self.last_verdicts.get(gpu))
-            ):
-                # Pool mode creates sessions even when no GPU is lendable (SPEC 2.16.5): an idle
-                # one keeps every device closed until a Rehome opens a GPU that can host it.
-                gpu = ""
-            if gpu is None or self.gated.get(s.id) == gpu or s.id in self.busy:
+            if s.id not in self.received:
                 continue
-            allow = [gpu] if gpu else []
-            others = [u for u in s.uuids if u != gpu]
-            self._submit(Gate(s.id, gpu), lambda s=s, allow=allow, others=others: self._gate(s.id, allow, others), None, None)
+            want = self._open_set(s.id)
+            if self.gated.get(s.id) == ",".join(sorted(want)) or s.id in self.busy:
+                continue
+            others = [u for u in s.uuids if u not in want]
+            self._submit(
+                Gate(s.id, want), lambda s=s, want=want, others=others: self._gate(s.id, want, others), None, None
+            )
 
     def _may_open(self, gpu: str) -> bool:
         """Whether a session with no GPU process may have this GPU's device file opened (fail safe)."""
         v = self.last_verdicts.get(gpu)
         return v is not None and not v.must_reclaim and v.state in (GpuState.IDLE, GpuState.LENDABLE, GpuState.LENT)
 
-    def _cap(self, cid: str, uuid: str) -> int:
-        """Memory limit for a session on `uuid`: its share of the GPU's spot capacity (SPEC 2.12)."""
+    def _cap(self, cid: str, uuid: str, share: float | None = None) -> int:
+        """Memory limit for a piece on `uuid`: its share of the GPU's spot capacity (SPEC 2.12)."""
         v = self.last_verdicts.get(uuid)
         capacity = (v.spot_capacity or v.lendable_memory) if v is not None else 0
-        return int(capacity * self._share(cid))
+        return int(capacity * (self._piece(cid, uuid) if share is None else share))
 
     def _dispatch(self, action: Action, now: float) -> None:
         cid = action.container_id
         visible = self.spot_info[cid].uuids if cid in self.spot_info else ()
         ck = self.checkpointer
+        pieces = list(self.received.get(cid, []))
         match action:
             case Move(_, src, dst, reason):
                 pids = self._pids_on(cid, src)
-                size = self._cap(cid, dst)
+                span = self._span(cid, pids, src)
+                if any(not can_host(self.last_verdicts.get(g)) for g in span):
+                    # A process using the reclaimed GPU also uses another GPU that cannot host spots:
+                    # moving it would put that context back on the owner's GPU, so the whole process
+                    # is parked and comes back when all its GPUs can host it (SPEC 2.12 rule 1).
+                    self._dispatch(Park(cid, src, f"{reason}; its processes also use {', '.join(span)}"), now)
+                    return
+                share = self._piece(cid, src)
+                size = self._cap(cid, dst, share)
+                after = self._swapped(pieces, src, dst)
+                before_open = self._open_set(cid)
+                after_open = tuple(dst if g == src else g for g in before_open)
                 log.info("spot %s: move %s -> %s (%s) pids=%s", cid[:12], src, dst, reason, pids)
 
                 def job() -> None:
-                    with self._all_open(cid, visible) as end:
-                        end.state = src  # if the move fails it stays where it was
-                        ck.move(cid, pids, src, dst, visible)
-                        end.state = dst
-                    ck.place(cid, pids[0], self._order(visible, dst), size)
-                    self.caps[cid] = size
+                    with self._all_open(cid, visible, keep=before_open) as end:
+                        ck.move(cid, pids, src, dst, visible)  # if the move fails it stays where it was
+                        end.keep = list(after_open)
+                    self._place_pieces(cid, pids[0], visible, after, {dst: size})
+                    self._remember_cap(cid, src, dst, size)
 
-                fallback = self._oom_job(cid, pids, self._order(visible, src), reason)
+                self._submit(action, job, self._oom_job(cid, pids, src, reason), None, after_open, (cid, src))
+                return
             case Park(_, src, reason):
                 pids = self._pids_on(cid, src)
+                span = self._span(cid, pids, src)
                 record = ParkedRecord(
-                    ParkedSpot(cid, src, visible, now, self._share(cid)), pids, self._mem_on(cid, src)
+                    ParkedSpot(cid, src, visible, now, self._piece(cid, src), self._others(pieces, src), span),
+                    pids, self._mem_on(cid, src),
                 )
+                before_open = self._open_set(cid)
+                after_open = self._open_set(cid, parked=self._parked_gpus(cid) | {src, *span})
                 log.info("spot %s: park off %s (%s) pids=%s", cid[:12], src, reason, pids)
 
                 def park_job() -> None:
-                    with self._all_open(cid, visible) as end:
-                        end.state = src
+                    with self._all_open(cid, visible, keep=before_open) as end:
                         ck.park(cid, pids)
-                        # Nothing of it is on a GPU now: every device closed in the same step,
-                        # so no new program can open the GPU just handed back to its owner.
-                        end.state = ""
+                        # Nothing of this piece is on a GPU now: its device files closed in the same
+                        # step, so no new program can open the GPU just handed back to its owner.
+                        end.keep = list(after_open)
 
-                self._submit(action, park_job, None, record)
+                self._submit(action, park_job, None, record, after_open)
                 return
             case Restore(_, src, dst):
-                record = self.parked[cid]
+                record = self.parked[(cid, src)]
                 size = int((self.last_verdicts[dst].spot_capacity if dst in self.last_verdicts else 0) * record.spot.share)
+                after = self._swapped(pieces, src, dst)
+                before_open = self._open_set(cid)
+                after_open = self._open_set(cid, after, self._parked_gpus(cid, skip=(cid, src)))
                 log.info("spot %s: restore parked %s -> %s", cid[:12], src, dst)
 
                 def job() -> None:
-                    with self._all_open(cid, record.spot.allowed) as end:
-                        end.state = ""  # still parked if it fails: no device
-                        ck.restore(cid, record.pids, src, dst, record.spot.allowed)
-                        end.state = dst
-                    ck.place(cid, record.pids[0], self._order(record.spot.allowed, dst), size)
-                    self.caps[cid] = size
+                    with self._all_open(cid, record.spot.allowed, keep=before_open) as end:
+                        ck.restore(cid, record.pids, src, dst, record.spot.allowed)  # still parked if it fails
+                        end.keep = list(after_open)
+                    self._place_pieces(cid, record.pids[0], record.spot.allowed, after, {dst: size})
+                    self._remember_cap(cid, src, dst, size)
 
-                fallback = None
+                self._submit(action, job, None, None, after_open)
+                return
             case Hold(_, gpus, reason):
                 pids = tuple(dict.fromkeys(p for g in gpus for p in self._pids_on(cid, g)))
                 log.warning("spot %s: %s; parking pids=%s and holding them", cid[:12], reason, pids)
@@ -638,11 +733,10 @@ class Controller:
                     ParkedSpot(cid, gpus[0], visible, now, self._share(cid)), pids,
                     sum(self._mem_on(cid, g) for g in gpus), hold=True,
                 )
-                home = self.assigned.get(cid, "")
+                before_open = self._open_set(cid)
 
                 def hold_job() -> None:
-                    with self._all_open(cid, visible) as end:
-                        end.state = home
+                    with self._all_open(cid, visible, keep=before_open):
                         ck.park(cid, pids)
 
                 self._submit(action, hold_job, None, record)
@@ -653,82 +747,147 @@ class Controller:
                 log.info("spot %s: memory limit raised to its share on %s (%d MiB)", cid[:12], gpu, size >> 20)
 
                 def job() -> None:
-                    ck.place(cid, pids[0], self._order(visible, gpu), size)
-                    self.caps[cid] = size
-
-                fallback = None
+                    self._place_pieces(cid, pids[0], visible, pieces, {gpu: size})
+                    self._remember_cap(cid, gpu, gpu, size)
             case Rehome(_, src, dst):
                 info = self.spot_info.get(cid)
                 user = info.user if info is not None else ""
-                size = self._cap(cid, dst)
+                share = self._piece(cid, src)
+                size = self._cap(cid, dst, share)
                 if not user:
                     log.error("spot %s: cannot rehome %s -> %s: session user unknown", cid[:12], src, dst)
                     return
+                after = self._swapped(pieces, src, dst)
+                after_open = self._open_set(cid, after)
                 log.info("spot %s: rehome %s -> %s (no GPU process, %d MiB)", cid[:12], src, dst, size >> 20)
 
                 def job() -> None:
-                    ck.place_as(cid, user, self._order(visible, dst), size)
-                    self._gate(cid, allow=[dst], deny=[u for u in visible if u != dst])
-                    self.caps[cid] = size
+                    sizes = self._limits(cid, after, {dst: size})
+                    ck.place_as(cid, user, self._order(visible, after), sizes, [sh for _, sh in after])
+                    self._gate(cid, allow=after_open, deny=[u for u in visible if u not in after_open])
+                    self._remember_cap(cid, src, dst, size)
 
-                fallback = None
+                self._submit(action, job, None, None, after_open)
+                return
             case Oom(_, gpu, reason):
                 # Per process (SPEC 2.12): one that installed the handler gets the error; one that
-                # did not is parked right away so it does not keep the owner's GPU.
-                pids = self._pids_on(cid, None)
+                # did not is parked right away so it does not keep the owner's GPU. The processes
+                # are those using the reclaimed GPU, whole, even if they use other GPUs as well.
+                pids = self._pids_on(cid, gpu)
                 ready = tuple(p for p in pids if self.handler_check(p))
                 silent = tuple(p for p in pids if p not in ready) if self.can_checkpoint else ()
                 log.warning(
                     "spot %s: out-of-memory error on %s (%s) pids=%s, parked without it=%s",
                     cid[:12], gpu, reason, ready or pids, silent,
                 )
-                oom = self._oom_job(cid, ready or pids, self._order(visible, gpu), reason)
+                oom = self._oom_job(cid, ready or pids, gpu, reason)
                 record = (
-                    ParkedRecord(ParkedSpot(cid, gpu, visible, now, self._share(cid)), silent, self._mem_on(cid, gpu))
+                    ParkedRecord(
+                        ParkedSpot(
+                            cid, gpu, visible, now, self._piece(cid, gpu), self._others(pieces, gpu),
+                            self._span(cid, silent, gpu),
+                        ),
+                        silent, self._mem_on(cid, gpu),
+                    )
                     if silent
                     else None
                 )
+                before_open = self._open_set(cid)
 
                 def job() -> None:
                     # The error goes out first (parking takes seconds), and even if parking the
                     # others fails; only a delivered error starts the grace period.
                     if ready or not silent:
                         oom()
-                        self.oomed[cid] = now  # the tick's clock, as placement compares with it
+                        self.oomed[(cid, gpu)] = now  # the tick's clock, as placement compares with it
                     if silent:
                         try:
-                            with self._all_open(cid, visible) as end:
-                                end.state = gpu  # the others keep running there
+                            with self._all_open(cid, visible, keep=before_open):  # the others keep running there
                                 ck.park(cid, silent)
                         except CheckpointError as e:
                             raise CheckpointError(f"processes {silent} are still on the GPU: {e}") from e
 
                 self._submit(action, job, None, record)
                 return
-        self._submit(action, job, fallback, None)
+            case _:
+                return
+        self._submit(action, job, None, None)
 
     @staticmethod
-    def _order(visible: Sequence[str], current: str) -> list[str]:
-        """Attached GPUs with the one the session runs on first: its programs' cuda:0."""
-        return [current, *(u for u in visible if u != current)]
+    def _order(visible: Sequence[str], pieces: Sequence[tuple[str, float]]) -> list[str]:
+        """The GPUs the session holds pieces on, in CUDA index order (cuda:0, ...), then the other attached ones."""
+        held = [g for g, _ in pieces]
+        return [*held, *(u for u in visible if u not in held)]
 
-    def _oom_job(self, cid: str, pids: tuple[int, ...], order: list[str], reason: str) -> Callable[[], None]:
+    @staticmethod
+    def _swapped(pieces: Sequence[tuple[str, float]], src: str, dst: str) -> list[tuple[str, float]]:
+        """The pieces after the one on `src` moved to `dst`: same index, same share."""
+        return [(dst if g == src else g, sh) for g, sh in pieces]
+
+    @staticmethod
+    def _others(pieces: Sequence[tuple[str, float]], gpu: str) -> tuple[str, ...]:
+        return tuple(g for g, _ in pieces if g != gpu)
+
+    def _span(self, cid: str, pids: Sequence[int], gpu: str) -> tuple[str, ...]:
+        """The other GPUs these processes of the session also use right now."""
+        return tuple(sorted(
+            o.uuid for o in self.last_obs.values()
+            if o.uuid != gpu and any(
+                p.kind is ProcKind.SPOT and p.container_id == cid and p.pid in pids for p in o.processes
+            )
+        ))
+
+    def _limits(self, cid: str, pieces: Sequence[tuple[str, float]], changed: Mapping[str, int]) -> list[int]:
+        """The memory limit of every piece, in index order: `changed` ones new, the rest as they are now."""
+        out: list[int] = []
+        for gpu, share in pieces:
+            if gpu in changed:
+                out.append(changed[gpu])
+            elif gpu in self.limited_gpus.get(cid, ()):
+                out.append(BLOCKED_BYTES)
+            else:
+                out.append(self.caps.get(cid, {}).get(gpu) or self._cap(cid, gpu, share))
+        return out
+
+    def _place_pieces(
+        self, cid: str, pid: int, visible: Sequence[str], pieces: Sequence[tuple[str, float]], changed: Mapping[str, int]
+    ) -> None:
+        """After the monitor changed a piece: the limits and the env file for programs started later (rule 6)."""
+        self.checkpointer.place(
+            cid, pid, self._order(visible, pieces), self._limits(cid, pieces, changed), [sh for _, sh in pieces]
+        )
+
+    def _remember_cap(self, cid: str, src: str, dst: str, size: int) -> None:
+        caps = self.caps.setdefault(cid, {})
+        caps.pop(src, None)
+        caps[dst] = size
+
+    def _oom_job(self, cid: str, pids: tuple[int, ...], gpu: str, reason: str) -> Callable[[], None]:
         """torch.OutOfMemoryError in the program right away (SPEC 2.12). Nothing is ever killed."""
         ck = self.checkpointer
+        pieces = list(self.received.get(cid, []))
+        visible = self.spot_info[cid].uuids if cid in self.spot_info else ()
+        order = self._order(visible, pieces)
+        # Only the reclaimed piece's limit drops to 1 MiB; the other pieces keep theirs.
+        limits = self._limits(cid, pieces, {gpu: BLOCKED_BYTES})
+        limits += [BLOCKED_BYTES] * (len(order) - len(limits))
+        shares = [sh for _, sh in pieces]
 
         def job() -> None:
-            ck.raise_oom(cid, pids, order, reason)
+            ck.raise_oom(cid, pids, order, reason, limits, shares)
             with self._lock:
-                self.limited.add(cid)  # every limit is 1 MiB now, until it is placed again
+                self.limited_gpus.setdefault(cid, set()).add(gpu)  # its limit is 1 MiB until it is placed again
 
         return job
 
     def _submit(
         self,
-        action: Action,
+        action: Action | Gate,
         job: Callable[[], None],
         fallback: Callable[[], None] | None,
         record: ParkedRecord | None,
+        gated: Sequence[str] | None = None,
+        oom_key: tuple[str, str] | None = None,
     ) -> None:
         cid = action.container_id
         self.busy[cid] = type(action).__name__
@@ -742,7 +901,8 @@ class Controller:
                 log.error("spot %s: %s failed: %s", cid[:12], type(action).__name__, e)
                 if fallback is not None:
                     log.warning("spot %s: raising the out-of-memory error instead", cid[:12])
-                    self.oomed[cid] = time.time()
+                    if oom_key is not None:
+                        self.oomed[oom_key] = time.time()
                     try:
                         fallback()
                     except (CheckpointError, OSError) as e2:
@@ -751,7 +911,7 @@ class Controller:
                 ok = False
                 log.exception("spot %s: %s crashed", cid[:12], type(action).__name__)
             with self._lock:
-                self._done.append((action, ok, record))
+                self._done.append((action, ok, record, tuple(gated) if gated is not None else None))
 
         self.workers.submit(run)
 
@@ -759,7 +919,7 @@ class Controller:
         with self._lock:
             done, self._done = self._done, []
         changed = False
-        for action, ok, record in done:
+        for action, ok, record, gated in done:
             cid = action.container_id
             self.busy.pop(cid, None)
             if isinstance(action, Hold):
@@ -772,27 +932,31 @@ class Controller:
                 )
                 changed = True
             elif isinstance(action, (Move, Restore, Rehome)) and ok:
-                self.assigned[cid] = action.dst
-                self.gated[cid] = action.dst
-                self.limited.discard(cid)
+                self.received[cid] = self._swapped(self.received.get(cid, []), action.src, action.dst)
+                self.limited_gpus.get(cid, set()).difference_update((action.src, action.dst))
                 self.waiting_since.pop(cid, None)
-                self.lost_gpu.discard(cid)
+                self.lost_gpu.discard((cid, action.src))
             elif isinstance(action, Gate) and ok:
-                self.gated[cid] = action.gpu
-
-            if isinstance(action, Park) and ok:
-                self.gated[cid] = ""  # every device closed
+                self.gated[cid] = ",".join(sorted(action.gpus))
+            if isinstance(action, (Move, Restore, Rehome, Park)) and ok and gated is not None:
+                self.gated[cid] = ",".join(sorted(gated))
             if isinstance(action, (Park, Oom)) and ok and record is not None:
-                old = self.parked.get(cid)
-                # A session may be parked in parts (processes without the handler first).
-                self.parked[cid] = (
-                    replace(old, pids=tuple(dict.fromkeys(old.pids + record.pids)), memory=old.memory + record.memory)
+                key = (cid, record.spot.src)
+                old = self.parked.get(key)
+                # A piece may be parked in parts (processes without the handler first).
+                self.parked[key] = (
+                    replace(
+                        old,
+                        spot=replace(old.spot, span=tuple(dict.fromkeys(old.spot.span + record.spot.span))),
+                        pids=tuple(dict.fromkeys(old.pids + record.pids)),
+                        memory=old.memory + record.memory,
+                    )
                     if old is not None
                     else record
                 )
                 changed = True
-            elif isinstance(action, Restore) and ok and cid in self.parked:
-                del self.parked[cid]
+            elif isinstance(action, Restore) and ok and (cid, action.src) in self.parked:
+                del self.parked[(cid, action.src)]
                 changed = True
         if changed:
             self._save_parked()
@@ -812,12 +976,18 @@ class Controller:
                 "state": str(v.state),
                 "lent_job": spots[0][:12] if spots else None,
                 "lent_since": since,
-                "spots": [{"container": c[:12], "share": self._share(c), "seen": self.first_seen.get(c)} for c in spots]
-                + [{"container": c[:12], "share": self._share(c), "seen": self.first_seen.get(c), "idle": True}
+                "spots": [
+                    {"container": c[:12], "share": self._piece(c, v.uuid), "seen": self.first_seen.get(c)}
+                    for c in spots
+                ]
+                + [{"container": c[:12], "share": self._piece(c, v.uuid), "seen": self.first_seen.get(c), "idle": True}
                    for c in idle.get(v.uuid, [])],
-                # Pool mode: idle sessions hold no share (SPEC 2.16.4).
+                # Pool mode: idle pieces hold no share (SPEC 2.16.4).
                 "spot_share": round(
-                    min(sum(self._share(c) for c in [*spots, *(idle.get(v.uuid, []) if self.pool is None else [])]), 1.0),
+                    min(sum(
+                        self._piece(c, v.uuid)
+                        for c in [*spots, *(idle.get(v.uuid, []) if self.pool is None else [])]
+                    ), 1.0),
                     4,
                 ),
             })
@@ -830,7 +1000,7 @@ class Controller:
             "gpus": gpus,
             "parked": [
                 {"container": c[:12], "from": r.spot.src, "since": r.spot.since}
-                for c, r in self.parked.items()
+                for (c, _), r in self.parked.items()
             ],
             "held": [
                 {"container": c[:12], "from": r.spot.src, "pids": list(r.pids), "since": r.spot.since}
@@ -909,19 +1079,29 @@ class Controller:
     def _spot_sessions(self) -> dict[str, dict]:
         """What each known spot session is going through, for its user (SPEC 2.9.1, 2.14)."""
         on_gpu: dict[str, str] = {}
+        on_pairs: set[tuple[str, str]] = set()
         for o in self.last_obs.values():
             for c in o.spot_containers:
                 on_gpu.setdefault(c, o.uuid)
+                on_pairs.add((c, o.uuid))
         out: dict[str, dict] = {}
-        for cid in sorted(set(self.spot_info) | set(self.parked) | set(self.held)):
+        parked_of: dict[str, ParkedRecord] = {}
+        for (c, _), r in self.parked.items():
+            if c not in parked_of or r.spot.since < parked_of[c].spot.since:
+                parked_of[c] = r
+        oom_of: dict[str, tuple[str, float]] = {}
+        for (c, g), t in self.oomed.items():
+            if (c, g) in on_pairs and (c not in oom_of or t > oom_of[c][1]):
+                oom_of[c] = (g, t)
+        for cid in sorted(set(self.spot_info) | set(parked_of) | set(self.held)):
             if cid in self.held:
                 r = self.held[cid]
                 entry = {"state": "held", "gpu": r.spot.src, "since": r.spot.since}
-            elif cid in self.parked:
-                r = self.parked[cid]
+            elif cid in parked_of:
+                r = parked_of[cid]
                 entry = {"state": "parked", "gpu": r.spot.src, "since": r.spot.since}
-            elif cid in on_gpu and cid in self.oomed:
-                entry = {"state": "oom", "gpu": on_gpu[cid], "since": self.oomed[cid]}
+            elif cid in oom_of:
+                entry = {"state": "oom", "gpu": oom_of[cid][0], "since": oom_of[cid][1]}
             elif cid in on_gpu:
                 gpu = on_gpu[cid]
                 entry = {"state": "running", "gpu": gpu, "since": self.spot_seen.get((cid, gpu))}

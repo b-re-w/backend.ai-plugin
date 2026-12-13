@@ -59,8 +59,8 @@ def test_no_target_raises_oom_then_parks_if_still_on_the_gpu():
     running = [RunningSpot("s1", frozenset({"A"}), ("A", "B"), 0)]
     [oom] = plan(verdicts, running, [], now=10, can_checkpoint=True, oom_grace=10)
     assert oom == Oom("s1", "A", "GPU is RECLAIMING")
-    assert plan(verdicts, running, [], now=15, can_checkpoint=True, oom_grace=10, oomed={"s1": 10}) == []
-    [park] = plan(verdicts, running, [], now=21, can_checkpoint=True, oom_grace=10, oomed={"s1": 10})
+    assert plan(verdicts, running, [], now=15, can_checkpoint=True, oom_grace=10, oomed={("s1", "A"): 10}) == []
+    [park] = plan(verdicts, running, [], now=21, can_checkpoint=True, oom_grace=10, oomed={("s1", "A"): 10})
     assert isinstance(park, Park) and park.src == "A"
     parked = [ParkedSpot("s1", "A", ("A", "B"), 21)]
     assert plan(verdicts, [], parked, now=500, can_checkpoint=True, oom_grace=10) == []  # waits, never killed
@@ -113,11 +113,68 @@ def test_second_spot_on_the_same_gpu_leaves_and_busy_is_skipped():
                 busy=frozenset({"new"})) == []
 
 
-def test_multi_gpu_spot_gets_the_oom_error():
+def test_session_on_the_gpus_it_was_given_is_not_an_error():
+    # SPEC 2.12 rule 8 (multi-GPU spot gets the OOM error) is gone within the received GPUs.
     verdicts = {"A": v("A", GpuState.LENT), "B": v("B", GpuState.LENT)}
-    running = [RunningSpot("s1", frozenset({"A", "B"}), ("A", "B"), 0)]
+    running = [RunningSpot("s1", frozenset({"A", "B"}), ("A", "B"), 0, pieces=(("A", 0.5), ("B", 1.0)))]
+    assert plan(verdicts, running, [], now=1, can_checkpoint=True, oom_grace=10) == []
+
+
+def test_session_using_a_gpu_it_was_not_given_is_held():
+    verdicts = {"A": v("A", GpuState.LENT), "B": v("B", GpuState.LENT)}
+    running = [RunningSpot("s1", frozenset({"A", "B"}), ("A", "B"), 0, pieces=(("A", 0.5),))]
+    [hold] = plan(verdicts, running, [], now=1, can_checkpoint=True, oom_grace=10)
+    assert hold.gpus == ("B",)
+
+
+def test_only_the_piece_on_the_reclaimed_gpu_moves():
+    verdicts = {
+        "A": v("A", GpuState.RECLAIMING, must=True, reasons=("owner back",)),
+        "B": v("B", GpuState.LENT),
+        "C": v("C", GpuState.LENDABLE),
+    }
+    running = [RunningSpot("s1", frozenset({"A", "B"}), ("A", "B", "C"), 0, pieces=(("A", 0.5), ("B", 1.0)))]
+    [mv] = plan(verdicts, running, [], now=1, can_checkpoint=True, oom_grace=10)
+    assert mv == Move("s1", "A", "C", "owner back")  # never onto B: the device map would swap the two
+
+
+def test_piece_without_a_target_gets_the_error_only_on_its_gpu_then_parks():
+    verdicts = {"A": v("A", GpuState.RECLAIMING, must=True), "B": v("B", GpuState.LENT)}
+    running = [RunningSpot("s1", frozenset({"A", "B"}), ("A", "B"), 0, pieces=(("A", 0.5), ("B", 1.0)))]
     [oom] = plan(verdicts, running, [], now=1, can_checkpoint=True, oom_grace=10)
-    assert isinstance(oom, Oom)
+    assert oom == Oom("s1", "A", "GPU is RECLAIMING")
+    # The grace period is per piece: A's old error does not skip the error for B's later reclaim.
+    verdicts["B"] = v("B", GpuState.RECLAIMING, must=True)
+    [park_a] = plan(verdicts, running, [], now=100, can_checkpoint=True, oom_grace=10, oomed={("s1", "A"): 1})
+    assert isinstance(park_a, Park) and park_a.src == "A"  # one action per session per tick, A first
+    after_a = [RunningSpot("s1", frozenset({"B"}), ("A", "B"), 0, pieces=(("A", 0.5), ("B", 1.0)))]
+    [oom_b] = plan(verdicts, after_a, [], now=101, can_checkpoint=True, oom_grace=10, oomed={("s1", "A"): 1})
+    assert oom_b == Oom("s1", "B", "GPU is RECLAIMING")
+
+
+def test_parked_piece_is_restored_next_to_its_other_pieces_not_onto_them():
+    verdicts = {"A": v("A", GpuState.BUSY), "B": v("B", GpuState.LENT), "C": v("C", GpuState.LENDABLE)}
+    parked = [ParkedSpot("s1", "A", ("A", "B", "C"), 1, 0.5, others=("B",))]
+    running = [RunningSpot("s1", frozenset({"B"}), ("A", "B", "C"), 0, pieces=(("A", 0.5), ("B", 1.0)))]
+    assert plan(verdicts, running, parked, now=5, can_checkpoint=True, oom_grace=10) == [Restore("s1", "A", "C")]
+
+
+def test_parked_process_that_spans_gpus_waits_until_all_of_them_host_spots():
+    verdicts = {"A": v("A", GpuState.LENDABLE), "B": v("B", GpuState.BUSY)}
+    parked = [ParkedSpot("s1", "A", ("A", "B"), 1, 0.5, others=("B",), span=("B",))]
+    assert plan(verdicts, [], parked, now=5, can_checkpoint=True, oom_grace=10) == []
+    verdicts["B"] = v("B", GpuState.LENT)
+    assert plan(verdicts, [], parked, now=5, can_checkpoint=True, oom_grace=10) == [Restore("s1", "A", "A")]
+
+
+def test_piece_over_the_gpu_total_leaves_but_never_onto_a_gpu_the_session_holds():
+    verdicts = {"A": v("A", GpuState.LENT), "B": v("B", GpuState.LENT), "C": v("C", GpuState.LENDABLE)}
+    running = [
+        RunningSpot("old", frozenset({"A"}), ("A", "B", "C"), 0, pieces=(("A", 0.75),)),
+        RunningSpot("two", frozenset({"A", "B"}), ("A", "B", "C"), 5, pieces=(("A", 0.5), ("B", 0.5))),
+    ]
+    [mv] = plan(verdicts, running, [], now=10, can_checkpoint=True, oom_grace=10)
+    assert mv == Move("two", "A", "C", "spot sessions on this GPU exceed one GPU in total")  # B: its own piece
 
 
 def test_device_map_is_a_swap_over_every_visible_gpu():
@@ -211,18 +268,18 @@ class FakeCkpt:
     def gate(self, cid, allow, deny):
         self.calls.append(("gate", tuple(allow), tuple(deny)))
 
-    def place(self, cid, pid, order, size):
-        self.calls.append(("place", pid, tuple(order), size))
+    def place(self, cid, pid, order, sizes, shares=()):
+        self.calls.append(("place", pid, tuple(order), tuple(sizes)))
 
-    def place_as(self, cid, user, order, size):
-        self.calls.append(("place_as", user, tuple(order), size))
+    def place_as(self, cid, user, order, sizes, shares=()):
+        self.calls.append(("place_as", user, tuple(order), tuple(sizes)))
 
     spot_env: str | None = None  # what an earlier monitor left in /tmp/labgpu-spot-env
 
     def read_spot_env(self, cid, user):
         return self.spot_env
 
-    def raise_oom(self, cid, pids, order, reason):
+    def raise_oom(self, cid, pids, order, reason, limits=None, shares=()):
         self.calls.append(("oom", tuple(pids), tuple(order)))
 
     def notify_resume(self, cid, user):
@@ -272,7 +329,7 @@ def test_controller_moves_spot_when_owner_returns(tmp_path):
     dst = ck.calls[0][3]
     # The new GPU becomes cuda:0 with its lendable memory; GPU-0 (back to its owner) gets 1 MiB.
     assert ck.calls[1][:2] == ("place", 20) and ck.calls[1][2][0] == dst and ck.calls[1][2][1] == "GPU-0"
-    assert ck.calls[1][3] > 80 * GiB
+    assert ck.calls[1][3][0] > 80 * GiB
     c.write_status(tmp_path / "status.json", 90)
     status = json.loads((tmp_path / "status.json").read_text())
     assert status["can_move"] is True and status["gpus"][0]["lent_job"] == SPOT[:12]
@@ -290,7 +347,7 @@ def test_controller_parks_then_restores_and_persists(tmp_path):
     assert ck.calls == [("park", (20,))]
     procs[0].pop()  # checkpointed: no longer on the GPU
     c.tick(85)  # records the park
-    assert "s" * 64 in c.parked and (tmp_path / "parked.json").exists()
+    assert ("s" * 64, "GPU-0") in c.parked and (tmp_path / "parked.json").exists()
     procs[2] = []  # GPU-2 frees up
     for t in (90, 160):
         c.tick(t)
@@ -478,7 +535,7 @@ def test_place_blocks_every_gpu_but_the_current_one():
     from labgpu.spot import ckpt
 
     calls = []
-    ckpt.place("c1", 4242, order=["GPU-b", "GPU-a", "GPU-c"], size=10 << 30,
+    ckpt.place("c1", 4242, order=["GPU-b", "GPU-a", "GPU-c"], sizes=[10 << 30],
                run=lambda cid, *argv, user: calls.append(argv) or "",
                identify=lambda p: ckpt.ProcIdentity(17, "1100:1200"))
     [argv] = calls
@@ -504,12 +561,12 @@ def test_mixed_processes_each_get_their_own_treatment(tmp_path):
     assert ck.calls == [("oom", (20,), ("GPU-0", "GPU-1", "GPU-2")), ("park", (21,))]
     procs[0].remove((21, 10 * GiB, 90, SPOT))
     c.tick(85)
-    assert c.parked[SPOT].pids == (21,)
+    assert c.parked[SPOT, "GPU-0"].pids == (21,)
     c.tick(91)  # 20 still holds the GPU after the grace: parked too, same record
     assert ck.calls[-1] == ("park", (20,))
     procs[0].remove((20, 20 * GiB, 90, SPOT))
     c.tick(92)
-    assert set(c.parked[SPOT].pids) == {20, 21}
+    assert set(c.parked[SPOT, "GPU-0"].pids) == {20, 21}
 
 
 def test_has_handler_reads_sigcgt(tmp_path):
@@ -533,7 +590,7 @@ def test_parked_spot_without_room_stays_parked(tmp_path):
     procs[0].pop()
     for t in (85, 400, 900):
         c.tick(t)
-    assert SPOT in c.parked and ck.calls == [("park", (20,))]  # waits off the GPU, never killed
+    assert (SPOT, "GPU-0") in c.parked and ck.calls == [("park", (20,))]  # waits off the GPU, never killed
 
 
 def test_sitecustomize_follows_the_monitor_env_file(tmp_path, monkeypatch):
@@ -574,7 +631,7 @@ def test_failed_park_still_sends_the_oom_error(tmp_path):
     procs[0][0] = (10, 4 * GiB, 80, OWNER)
     c.tick(80)
     assert ck.calls == [("oom", (20,), ("GPU-0", "GPU-1", "GPU-2")), ("park-failed", (21,))]
-    assert c.oomed[SPOT] == 80 and SPOT not in c.parked
+    assert c.oomed[SPOT, "GPU-0"] == 80 and (SPOT, "GPU-0") not in c.parked
 
 
 def test_process_on_a_gpu_it_was_not_given_is_held_off_it(tmp_path):
@@ -589,7 +646,7 @@ def test_process_on_a_gpu_it_was_not_given_is_held_off_it(tmp_path):
     assert ck.calls == [("park", (30,))]  # right away, no grace, the rest untouched
     procs[1] = []
     c.tick(85)
-    assert c.held[SPOT].pids == (30,) and SPOT not in c.parked
+    assert c.held[SPOT].pids == (30,) and (SPOT, "GPU-0") not in c.parked
     for t in (90, 400):
         c.tick(t)
     assert not any(call[0] == "restore" for call in ck.calls)  # never restored automatically
@@ -835,7 +892,7 @@ def test_restore_skips_parked_processes_that_ended(tmp_path):
     c.tick(85)
     gone.add(20)  # one of them ends while parked
     c.tick(86)
-    assert c.parked[SPOT].pids == (21,)
+    assert c.parked[SPOT, "GPU-0"].pids == (21,)
     assert json.loads((tmp_path / "parked.json").read_text())[0]["pids"] == [21]
     procs[2] = []
     for t in (90, 160):
@@ -858,7 +915,7 @@ def test_parked_record_is_forgotten_when_every_process_ended(tmp_path):
     c.tick(80)
     procs[0].pop()
     c.tick(85)
-    assert SPOT in c.parked
+    assert (SPOT, "GPU-0") in c.parked
     gone.add(20)
     procs[2] = []
     for t in (90, 160):
@@ -1024,7 +1081,7 @@ def test_spot_left_at_1mib_after_an_oom_error_gets_a_free_gpu_back(tmp_path):
     for t in (90, 160):
         c.tick(t)
     place = [call for call in ck.calls if call[0] == "place_as"]
-    assert place and place[0][1] == "1000:1000" and place[0][2][0] == "GPU-2" and place[0][3] > 80 * GiB
+    assert place and place[0][1] == "1000:1000" and place[0][2][0] == "GPU-2" and place[0][3][0] > 80 * GiB
     c.tick(165)
     assert c.assigned[SPOT] == "GPU-2" and SPOT not in c.limited
     c.write_status(tmp_path / "status.json", 165)
@@ -1144,14 +1201,14 @@ def test_waiting_session_after_its_parked_pid_ended_keeps_every_device_closed(tm
     c.tick(80)
     procs[0].pop()
     c.tick(85)
-    assert SPOT in c.parked
+    assert (SPOT, "GPU-0") in c.parked
     # Its only parked pid ends while no GPU has room: the record goes, the session waits.
     gone.add(20)
     procs[1] = [(11, 60 * GiB, 50, None)]
     procs[2] = [(12, 60 * GiB, 50, None)]
     ck.calls.clear()
     c.tick(86)
-    assert SPOT not in c.parked and SPOT in c.waiting_since
+    assert (SPOT, "GPU-0") not in c.parked and SPOT in c.waiting_since
     assert all(not x[1] for x in ck.calls if x[0] == "gate")  # the old GPU-0 is not reopened
     assert c.gated[SPOT] == ""
     for t in (87, 88, 100):
