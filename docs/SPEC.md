@@ -32,7 +32,8 @@
 - 엔트리 포인트 그룹 `backendai_accelerator_v21`에 두 종류를 등록합니다.
   - **`cuda_frac`** → `CUDAFracPlugin`. `key` 기본값 **`cuda`**. 노드의 GPU가 모두 같은 종류일 때 씁니다.
     WebUI가 `cuda.shares`를 fGPU로 인식합니다.
-  - **`gpu_slot_1` ~ `gpu_slot_5`** → `GpuSlotPlugin1~5`. GPU 종류별 슬롯용입니다(1.11). `key` 설정이 없으면
+  - **`gpu_slot_1` ~ `gpu_slot_4`** → `GpuSlotPlugin1~4`. GPU 종류별 슬롯용입니다(1.11). (`GpuSlotPlugin5`, `SpotSlotPlugin5` 클래스는
+    코드에 남아 있지만 2026-12-13 B300 반납 뒤 엔트리 포인트 등록을 뺐습니다. 다섯째 종류가 생기면 `pyproject.toml`에 다시 넣습니다.) `key` 설정이 없으면
     `init()`에서 예외를 내고, agent는 그 플러그인을 로그만 남기고 건너뜁니다.
 - 같은 에이전트에서 오픈소스 `cuda` 플러그인과 함께 쓸 수 없습니다. `agent.toml`에서 막습니다.
   **주의:** `allow-`/`block-compute-plugins`는 엔트리 포인트 이름이 아니라 **모듈 경로 접두사**로 맞춥니다
@@ -194,6 +195,9 @@ CPU·RAM은 agent 하나가 관리하므로 종류와 상관없이 유동적으�
   런처에 보이는 이름은 `display_name`, `display_unit`입니다.
 
 #### 1.11.1 B300 임시 서버 (`i-B300-TMP`)
+
+> **2026-12-13 반납, 제거됨(사용자 결정).** 서버는 반납되었고 `gpu_slot_5`/`gpu_spot_5` 엔트리 포인트, `register_slots.sh`의
+> B300 줄, etcd의 `gpu_slot_5` 설정과 `cuda-b300.shares` 슬롯 정의를 뺐습니다. 아래는 기록으로만 남깁니다.
 
 약 1개월 동안 연구실 클러스터에 합류하는 임시 서버입니다. NVIDIA B300 SXM6 8장(장당 약 275GB), 드라이버 580 /
 CUDA 13입니다. 기존 종류와 똑같은 방식으로 종류 하나를 더 등록합니다. 코드 구조는 바뀌지 않습니다.
@@ -486,7 +490,7 @@ OOM 오류로 한도를 1MiB로 낮춘 세션(`limited`).
 
 > 2026-10-24 결정으로 스팟 CPU·RAM 풀, GPU 몫 미예약, GPU 안 쓰는 스팟은 정리하지 않음 정책이 2.16에 추가되었습니다. 규칙 1-1은 2.16.4가 대체합니다. **구현됨(GPU 쪽과 슬롯 보고): `monitor/pool/enabled = "true"`인 노드에서만 적용되고, 꺼져 있으면(기본) 이 절의 동작 그대로입니다.**
 
-**Backend.AI 쪽 (`gpu_spot_1..5` 플러그인, `labgpu.accelerator.spot_plugin`)**
+**Backend.AI 쪽 (`gpu_spot_1..4` 플러그인, `labgpu.accelerator.spot_plugin`)**
 
 - 각 플러그인은 GPU 종류 하나를 맡아 `<key>.shares` 슬롯을 냅니다(예: key `cuda-pro6000-spot` →
   `cuda-pro6000-spot.shares`). **소수로 요청할 수 있습니다**(사용자 결정, 0.01 단위). 세션 하나가 받는 양 `s`는

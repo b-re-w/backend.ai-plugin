@@ -98,14 +98,14 @@ def test_b300_model_matching_and_labels():
     assert selector.matches("NVIDIA B300 SXM6 AC", 275 * GiB)
 
 
-def test_entry_points_cover_slot_and_spot_5():
+def test_slot_and_spot_5_classes_kept_but_not_registered():
     import tomllib
     from pathlib import Path
 
     eps = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8"))[
         "project"]["entry-points"]["backendai_accelerator_v21"]
-    assert eps["gpu_slot_5"] == "labgpu.accelerator.gpu_slot:GpuSlotPlugin5"
-    assert eps["gpu_spot_5"] == "labgpu.accelerator.gpu_spot:SpotSlotPlugin5"
+    # B300 was returned (SPEC 1.11.1): the classes stay, the entry points are not registered.
+    assert "gpu_slot_5" not in eps and "gpu_spot_5" not in eps
     # Source text only: the plugin modules need ai.backend.* to import (pure tests must not).
     accelerator = Path(__file__).parent.parent / "src" / "labgpu" / "accelerator"
     assert 'class GpuSlotPlugin5(LabGpuPlugin):\n    entry_name = "gpu_slot_5"' in (
