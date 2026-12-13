@@ -164,9 +164,12 @@ class LabGpuSpotPlugin(AbstractComputePlugin):
             )
             self.enabled = False
             return
-        if str(cfg.get("monitor_enabled", "true")).lower() not in ("0", "false", "no"):
-            self._start_monitor(cfg.get("monitor") or {}, state_dir)
-        self.pool = self._read_pool(cfg.get("monitor") or {})
+        # SPEC 2.13: every gpu_spot_N loads on every node, but only one with GPUs of its model here
+        # may start the monitor or size the pool, so a node never runs on another node's settings.
+        if self._gpus:
+            if str(cfg.get("monitor_enabled", "true")).lower() not in ("0", "false", "no"):
+                self._start_monitor(cfg.get("monitor") or {}, state_dir)
+            self.pool = self._read_pool(cfg.get("monitor") or {})
         spot_section = (cfg.get("monitor") or {}).get("spot") or {}
         self.cuda_checkpoint = (
             Path(spot_section["cuda_checkpoint"])

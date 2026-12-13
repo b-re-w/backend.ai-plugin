@@ -435,3 +435,19 @@ def test_bad_spot_unit_falls_back_to_one(fake_primary, tmp_path):
         spot = init_plugin(SpotSlotPlugin1, fake_primary, key="pro6000-spot", model_pattern="*PRO 6000*",
                            spot_status_path=str(tmp_path / "s.json"), monitor_enabled="false", unit=bad)
         assert spot.unit == Decimal(1), bad
+
+
+def test_spot_plugin_without_local_gpus_starts_no_monitor_and_no_pool(fake_primary, tmp_path, monkeypatch):
+    """SPEC 2.13: a gpu_spot_N whose model this node lacks never runs the node on its settings."""
+    from labgpu.accelerator import spot_plugin
+    from labgpu.accelerator.spot_plugin import SpotSlotPlugin4
+
+    started = []
+    monkeypatch.setattr(spot_plugin.LabGpuSpotPlugin, "_start_monitor", lambda self, *a: started.append(self))
+    monitor = {"pool": {"enabled": "true", "cpu_cores": "1", "mem_gib": "1", "overcommit_max_sessions": "6"}}
+    spot = init_plugin(SpotSlotPlugin4, fake_primary, key="h100-spot", model_pattern="*H100*",
+                       spot_status_path=str(tmp_path / "s.json"), monitor=monitor)
+    assert spot.pool is None and started == []
+    mine = init_plugin(spot_plugin.SpotSlotPlugin1, fake_primary, key="pro6000-spot", model_pattern="*PRO 6000*",
+                       spot_status_path=str(tmp_path / "s.json"), monitor=monitor)
+    assert mine.pool is not None and started == [mine]
